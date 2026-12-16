@@ -55,23 +55,26 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (pin.isEmpty()) return
         val handler = Handler(Looper.getMainLooper())
 
+        // Langkah 1: Pastikan papan angka sandi muncul (sapu layar ke atas jika belum tampil)
         handler.postDelayed({
             if (findDigitBounds("1") == null && findDigitBounds("5") == null) {
                 performSwipeUpGesture()
             }
-        }, 450L)
+        }, 550L)
 
+        // Langkah 2: Ketuk setiap angka sandi 4 digit
         handler.postDelayed({
             pin.forEachIndexed { index, digitChar ->
                 handler.postDelayed({
                     tapDigitButton(digitChar.toString())
-                }, index * 260L)
+                }, index * 280L)
             }
 
+            // Langkah 3: Ketuk tombol OK/Enter jika layar kunci membutuhkannya
             handler.postDelayed({
                 tapConfirmButton()
-            }, (pin.length * 260L) + 300L)
-        }, 1250L)
+            }, (pin.length * 280L) + 300L)
+        }, 1350L)
     }
 
     private fun performSwipeUpGesture() {
@@ -95,7 +98,40 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (bounds != null) {
             tapScreenCoordinates(bounds.centerX().toFloat(), bounds.centerY().toFloat())
         } else {
-            Log.w(TAG, "Tombol angka $digit tidak ditemukan di layar")
+            // Cadangan jika sistem HP menyembunyikan teks/ID tombol sandi di layar kunci
+            val fallback = getFallbackKeypadCoordinates(digit)
+            if (fallback != null) {
+                tapScreenCoordinates(fallback.first, fallback.second)
+            }
+        }
+    }
+
+    private fun getFallbackKeypadCoordinates(digit: String): Pair<Float, Float>? {
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.toFloat()
+        val h = metrics.heightPixels.toFloat()
+
+        val colLeft = w * 0.22f
+        val colCenter = w * 0.50f
+        val colRight = w * 0.78f
+
+        val row1 = h * 0.55f
+        val row2 = h * 0.65f
+        val row3 = h * 0.75f
+        val row4 = h * 0.85f
+
+        return when (digit) {
+            "1" -> Pair(colLeft, row1)
+            "2" -> Pair(colCenter, row1)
+            "3" -> Pair(colRight, row1)
+            "4" -> Pair(colLeft, row2)
+            "5" -> Pair(colCenter, row2)
+            "6" -> Pair(colRight, row2)
+            "7" -> Pair(colLeft, row3)
+            "8" -> Pair(colCenter, row3)
+            "9" -> Pair(colRight, row3)
+            "0" -> Pair(colCenter, row4)
+            else -> null
         }
     }
 
@@ -135,7 +171,8 @@ class JarvisAccessibilityService : AccessibilityService() {
             "num$digit",
             "num_$digit",
             "button$digit",
-            "btn_$digit"
+            "btn_$digit",
+            "pad_$digit"
         )
 
         for (root in roots) {
