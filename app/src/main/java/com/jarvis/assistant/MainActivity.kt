@@ -37,7 +37,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
-        val btnSetupPinPoints = findViewById<Button>(R.id.btnSetupPinPoints)
+        val btnVoiceLock = findViewById<Button>(R.id.btnVoiceLock)
         val btnGrantPermissions = findViewById<Button>(R.id.btnGrantPermissions)
         val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
         val btnStartJarvis = findViewById<Button>(R.id.btnStartJarvis)
@@ -45,8 +45,8 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
 
-        btnSetupPinPoints.setOnClickListener {
-            startActivity(Intent(this, PinSetupActivity::class.java))
+        btnVoiceLock.setOnClickListener {
+            startActivity(Intent(this, VoiceLockSetupActivity::class.java))
         }
 
         btnGrantPermissions.setOnClickListener {
@@ -141,8 +141,20 @@ class MainActivity : AppCompatActivity() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
         val accessOk = JarvisAccessibilityService.instance != null
-        val pinPointsSet = prefs.getBoolean("pin_points_set", false)
         val enabled = prefs.getBoolean("jarvis_enabled", false)
+
+        val vlEnabled = VoicePrintManager.isEnabled(this)
+        val vlHasProfile = VoicePrintManager.loadOwnerProfile(this) != null
+        val vlPipe = VoicePrintManager.getPipeStatus(this)
+        val vlThreshold = VoicePrintManager.getThreshold(this)
+        val vlStatusText = when {
+            !vlHasProfile -> "Belum Rekam"
+            !vlEnabled -> "Nonaktif"
+            vlPipe == "fallback_google" -> "Fallback (Google Mic)"
+            vlPipe == "unsupported_sdk" -> "Butuh Android 13+"
+            vlPipe == "mic_error" -> "Error Mic"
+            else -> "AKTIF ($vlThreshold%)"
+        }
 
         val status = buildString {
             append(if (enabled) "Status Service: AKTIF DI BACKGROUND\n" else "Status Service: NONAKTIF\n")
@@ -150,7 +162,7 @@ class MainActivity : AppCompatActivity() {
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
-            append("Sandi: ${if (pinPointsSet) "4 Titik Siap" else "Belum Diatur"}")
+            append("Voice Lock: $vlStatusText")
         }
         tvStatus.text = status
     }
