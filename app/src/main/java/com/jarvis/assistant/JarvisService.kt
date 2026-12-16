@@ -109,7 +109,7 @@ class JarvisService : Service(), RecognitionListener {
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Jarvis Aktif")
-            .setContentText("Siap mendengarkan: "Jarvis bangun" / "Halo Jarvis"")
+            .setContentText("Siap mendengarkan: 'Jarvis bangun' / 'Halo Jarvis'")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
