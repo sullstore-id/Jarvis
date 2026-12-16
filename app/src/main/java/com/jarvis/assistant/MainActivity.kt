@@ -10,7 +10,6 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
-import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,7 +19,6 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
-    private lateinit var etLockPin: EditText
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -39,22 +37,16 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
-        etLockPin = findViewById(R.id.etLockPin)
-        val btnSavePin = findViewById<Button>(R.id.btnSavePin)
+        val btnSetupPinPoints = findViewById<Button>(R.id.btnSetupPinPoints)
         val btnGrantPermissions = findViewById<Button>(R.id.btnGrantPermissions)
         val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
         val btnStartJarvis = findViewById<Button>(R.id.btnStartJarvis)
         val btnStopJarvis = findViewById<Button>(R.id.btnStopJarvis)
 
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-        etLockPin.setText(prefs.getString("lock_pin", ""))
 
-        btnSavePin.setOnClickListener {
-            val pin = etLockPin.text.toString().trim()
-            prefs.edit().putString("lock_pin", pin).apply()
-            val msg = if (pin.isEmpty()) "PIN dihapus" else "PIN lockscreen disimpan!"
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-            updateStatusText()
+        btnSetupPinPoints.setOnClickListener {
+            startActivity(Intent(this, PinSetupActivity::class.java))
         }
 
         btnGrantPermissions.setOnClickListener {
@@ -62,7 +54,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnAccessibility.setOnClickListener {
-            Toast.makeText(this, "Cari 'Jarvis' di Layanan Terinstal lalu aktifkan", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Cari 'Jarvis Assistant' di Layanan Terinstal lalu aktifkan", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
@@ -149,7 +141,7 @@ class MainActivity : AppCompatActivity() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
         val accessOk = JarvisAccessibilityService.instance != null
-        val pinSet = !prefs.getString("lock_pin", "").isNullOrEmpty()
+        val pinPointsSet = prefs.getBoolean("pin_points_set", false)
         val enabled = prefs.getBoolean("jarvis_enabled", false)
 
         val status = buildString {
@@ -158,7 +150,7 @@ class MainActivity : AppCompatActivity() {
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
-            append("PIN: ${if (pinSet) "Tersimpan" else "Kosong"}")
+            append("Sandi: ${if (pinPointsSet) "4 Titik Siap" else "Belum Diatur"}")
         }
         tvStatus.text = status
     }
