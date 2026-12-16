@@ -52,66 +52,29 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="1. Layar Mati: 'Jarvis bangun' -> 'Siap tuan'\n2. Buka Kunci: Ucapkan 'Buka HP' atau 'Buka lockscreen'\n3. Cek Waktu: 'Jarvis sekarang jam berapa'\n4. Buka Aplikasi: 'Buka TikTok', 'YouTube', 'WhatsApp'"
+                android:text="1. Layar Mati: 'Jarvis bangun' -> 'Siap tuan'\n2. Buka Kunci: 'Buka HP' (Auto-klik sandi kilat)\n3. Kunci HP: 'Jarvis matikan HP'\n4. Senter: 'Jarvis hidupkan senter' / 'Matikan senter'\n5. Cek Waktu: 'Jarvis sekarang jam berapa'\n6. Aplikasi: 'Buka TikTok' / 'Jarvis keluar aplikasi'"
                 android:textColor="#ECEFF1"
                 android:textSize="13sp"
                 android:lineSpacingExtra="4dp" />
         </LinearLayout>
 
-        <LinearLayout
+        <Button
+            android:id="@+id/btnSetupPinPoints"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:background="#131A2A"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="PIN Lockscreen (Opsional untuk Auto-Unlock):"
-                android:textColor="#00E5FF"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:orientation="horizontal">
-
-                <EditText
-                    android:id="@+id/etLockPin"
-                    android:layout_width="0dp"
-                    android:layout_height="48dp"
-                    android:layout_weight="1"
-                    android:background="#1E2738"
-                    android:hint="Masukkan PIN HP (4-6 digit)"
-                    android:inputType="numberPassword"
-                    android:maxLength="8"
-                    android:paddingHorizontal="12dp"
-                    android:textColor="#FFFFFF"
-                    android:textColorHint="#78909C"
-                    android:textSize="14sp" />
-
-                <Button
-                    android:id="@+id/btnSavePin"
-                    android:layout_width="wrap_content"
-                    android:layout_height="48dp"
-                    android:layout_marginStart="8dp"
-                    android:backgroundTint="#00E5FF"
-                    android:text="Simpan"
-                    android:textAllCaps="false"
-                    android:textColor="#0A0E17"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </LinearLayout>
+            android:layout_height="52dp"
+            android:layout_marginTop="18dp"
+            android:backgroundTint="#131A2A"
+            android:text="Atur Sandi HP (4 Titik Klik Cepat)"
+            android:textAllCaps="false"
+            android:textColor="#00E5FF"
+            android:textSize="14sp"
+            android:textStyle="bold" />
 
         <Button
             android:id="@+id/btnGrantPermissions"
             android:layout_width="match_parent"
             android:layout_height="50dp"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="12dp"
             android:background="@drawable/bg_button"
             android:text="1. Berikan Izin Mic, Overlay &amp; Baterai"
             android:textAllCaps="false"
@@ -125,7 +88,7 @@
             android:layout_height="50dp"
             android:layout_marginTop="10dp"
             android:backgroundTint="#1E2738"
-            android:text="2. Aktifkan Aksesibilitas (Untuk Auto-PIN)"
+            android:text="2. Aktifkan Aksesibilitas (Untuk Auto-Unlock)"
             android:textAllCaps="false"
             android:textColor="#00E5FF"
             android:textSize="14sp"
