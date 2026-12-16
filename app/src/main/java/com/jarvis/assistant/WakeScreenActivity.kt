@@ -29,11 +29,18 @@ class WakeScreenActivity : AppCompatActivity() {
         if (shouldUnlock) {
             dismissKeyguardAndUnlock()
         } else {
-            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 600L)
+            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 500L)
         }
     }
 
     private fun dismissKeyguardAndUnlock() {
+        val savedPin = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
+            .getString("lock_pin", "") ?: ""
+
+        if (savedPin.isNotEmpty()) {
+            JarvisAccessibilityService.enterPinOnLockscreen(savedPin)
+        }
+
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             keyguardManager.requestDismissKeyguard(
@@ -55,13 +62,11 @@ class WakeScreenActivity : AppCompatActivity() {
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
-            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 600L)
         }
 
-        val savedPin = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-            .getString("lock_pin", "") ?: ""
-        if (savedPin.isNotEmpty()) {
-            JarvisAccessibilityService.enterPinOnLockscreen(savedPin)
-        }
+        // Pastikan activity transparan tertutup bersih setelah proses PIN selesai
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (!isFinishing) finish()
+        }, 3200L)
     }
 }
