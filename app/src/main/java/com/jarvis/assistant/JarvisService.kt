@@ -1,5 +1,7 @@
 package com.jarvis.assistant
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.NotificationChannel
@@ -8,15 +10,21 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.speech.RecognitionListener
@@ -26,6 +34,9 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.io.IOException
+import java.io.OutputStream
 import java.util.Calendar
 import java.util.Locale
 
@@ -44,12 +55,30 @@ class JarvisService : Service(), RecognitionListener {
     private var commandTimeoutRunnable: Runnable? = null
     private var speakingWatchdogRunnable: Runnable? = null
 
+    // Komponen AudioRecord + Ring Buffer + Pipe untuk Voice Lock (Android 13+)
+    private val ringBufferSize = VoicePrintManager.SAMPLE_RATE * 3 // 3 detik audio
+    private val ringBuffer = ShortArray(ringBufferSize)
+    private var ringWritePos = 0
+    private var ringFilled = false
+    private val ringLock = Any()
+
+    private val pipeLock = Any()
+    private var currentReadFd: ParcelFileDescriptor? = null
+    private var pipeOutputStream: OutputStream? = null
+
+    @Volatile
+    private var isAudioLoopRunning = false
+    private var audioThread: Thread? = null
+    private var useAudioPipe = false
+    private var pipeErrorCount = 0
+
     companion object {
         private const val TAG = "JarvisService"
         private const val CHANNEL_ID = "jarvis_foreground_channel"
         private const val NOTIFICATION_ID = 101
         private const val COMMAND_WINDOW_MS = 8500L
         private const val WAKE_COOLDOWN_MS = 3500L
+        private const val MAX_PIPE_ERRORS = 4
     }
 
     override fun onCreate() {
@@ -57,6 +86,7 @@ class JarvisService : Service(), RecognitionListener {
         startForegroundJarvis()
         initTextToSpeech()
         mainHandler.post {
+            configureVoiceLockAudioMode()
             initSpeechRecognizer()
             startListeningSafe(300L)
         }
@@ -67,11 +97,12 @@ class JarvisService : Service(), RecognitionListener {
         if (tts == null) {
             initTextToSpeech()
         }
-        if (speechRecognizer == null) {
-            mainHandler.post {
+        mainHandler.post {
+            configureVoiceLockAudioMode()
+            if (speechRecognizer == null) {
                 initSpeechRecognizer()
-                startListeningSafe(300L)
             }
+            startListeningSafe(300L)
         }
         return START_STICKY
     }
@@ -116,8 +147,9 @@ class JarvisService : Service(), RecognitionListener {
             this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE
         )
 
+        val lockLabel = if (VoicePrintManager.isEnabled(this)) " [Voice Lock Aktif]" else ""
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Jarvis Aktif")
+            .setContentTitle("Jarvis Aktif$lockLabel")
             .setContentText("Siap mendengarkan: 'Jarvis bangun' / 'Halo Jarvis'")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
@@ -135,6 +167,240 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun configureVoiceLockAudioMode() {
+        val lockActive = VoicePrintManager.isEnabled(this)
+        if (!lockActive) {
+            useAudioPipe = false
+            pipeErrorCount = 0
+            VoicePrintManager.setPipeStatus(this, "off")
+            stopAudioEngine()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            useAudioPipe = false
+            VoicePrintManager.setPipeStatus(this, "unsupported_sdk")
+            stopAudioEngine()
+            return
+        }
+
+        val hasMic = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            useAudioPipe = false
+            VoicePrintManager.setPipeStatus(this, "mic_error")
+            return
+        }
+
+        useAudioPipe = true
+        pipeErrorCount = 0
+        VoicePrintManager.setPipeStatus(this, "active")
+        startAudioEngine()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioEngine() {
+        if (isAudioLoopRunning) return
+        clearRingBuffer()
+        isAudioLoopRunning = true
+
+        audioThread = Thread {
+            val sr = VoicePrintManager.SAMPLE_RATE
+            val minBuf = AudioRecord.getMinBufferSize(
+                sr,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                isAudioLoopRunning = false
+                useAudioPipe = false
+                VoicePrintManager.setPipeStatus(this, "mic_error")
+                return@Thread
+            }
+
+            var recorder: AudioRecord? = null
+            try {
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sr,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf * 2, 4096)
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    isAudioLoopRunning = false
+                    useAudioPipe = false
+                    VoicePrintManager.setPipeStatus(this, "mic_error")
+                    return@Thread
+                }
+
+                recorder.startRecording()
+                val shortBuf = ShortArray(512)
+                val byteBuf = ByteArray(shortBuf.size * 2)
+
+                while (isAudioLoopRunning) {
+                    val readCount = recorder.read(shortBuf, 0, shortBuf.size)
+                    if (readCount > 0) {
+                        if (!isSpeaking) {
+                            writeRingBuffer(shortBuf, readCount)
+                            shortsToLittleEndianBytes(shortBuf, readCount, byteBuf)
+                            synchronized(pipeLock) {
+                                val out = pipeOutputStream
+                                if (out != null) {
+                                    try {
+                                        out.write(byteBuf, 0, readCount * 2)
+                                    } catch (_: IOException) {
+                                        try {
+                                            out.close()
+                                        } catch (_: Exception) {
+                                        }
+                                        pipeOutputStream = null
+                                    }
+                                }
+                            }
+                        }
+                    } else if (readCount < 0) {
+                        break
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error AudioRecord Voice Lock: ${e.message}")
+                useAudioPipe = false
+                VoicePrintManager.setPipeStatus(this, "mic_error")
+            } finally {
+                isAudioLoopRunning = false
+                closePipeStreams()
+                try {
+                    recorder?.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    recorder?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }.apply {
+            name = "JarvisVoiceLockAudio"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopAudioEngine() {
+        isAudioLoopRunning = false
+        closePipeStreams()
+        audioThread = null
+    }
+
+    private fun createNewAudioPipe(): ParcelFileDescriptor? {
+        closePipeStreams()
+        return try {
+            val pipe = ParcelFileDescriptor.createPipe()
+            synchronized(pipeLock) {
+                currentReadFd = pipe[0]
+                pipeOutputStream = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+            }
+            pipe[0]
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal membuat pipe audio: ${e.message}")
+            null
+        }
+    }
+
+    private fun closePipeWriteOnly() {
+        synchronized(pipeLock) {
+            try {
+                pipeOutputStream?.close()
+            } catch (_: Exception) {
+            }
+            pipeOutputStream = null
+        }
+    }
+
+    private fun closePipeStreams() {
+        synchronized(pipeLock) {
+            try {
+                pipeOutputStream?.close()
+            } catch (_: Exception) {
+            }
+            pipeOutputStream = null
+            try {
+                currentReadFd?.close()
+            } catch (_: Exception) {
+            }
+            currentReadFd = null
+        }
+    }
+
+    private fun writeRingBuffer(src: ShortArray, count: Int) {
+        synchronized(ringLock) {
+            for (i in 0 until count) {
+                ringBuffer[ringWritePos] = src[i]
+                ringWritePos++
+                if (ringWritePos >= ringBufferSize) {
+                    ringWritePos = 0
+                    ringFilled = true
+                }
+            }
+        }
+    }
+
+    private fun clearRingBuffer() {
+        synchronized(ringLock) {
+            ringWritePos = 0
+            ringFilled = false
+        }
+    }
+
+    private fun audioRingSnapshot(seconds: Float): ShortArray {
+        val wantSamples = (VoicePrintManager.SAMPLE_RATE * seconds).toInt().coerceAtMost(ringBufferSize)
+        synchronized(ringLock) {
+            val available = if (ringFilled) ringBufferSize else ringWritePos
+            val count = minOf(wantSamples, available)
+            if (count <= 0) return ShortArray(0)
+            val out = ShortArray(count)
+            var start = ringWritePos - count
+            if (start < 0) start += ringBufferSize
+            for (i in 0 until count) {
+                out[i] = ringBuffer[(start + i) % ringBufferSize]
+            }
+            return out
+        }
+    }
+
+    private fun shortsToLittleEndianBytes(src: ShortArray, count: Int, dst: ByteArray) {
+        for (i in 0 until count) {
+            val s = src[i].toInt()
+            dst[i * 2] = (s and 0xFF).toByte()
+            dst[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+    }
+
+    private fun verifyCurrentVoice(isPartial: Boolean): Boolean {
+        if (!VoicePrintManager.isEnabled(this)) return true
+        if (!useAudioPipe) {
+            // Mode fallback jika Google App menolak EXTRA_AUDIO_SOURCE
+            return true
+        }
+
+        val ownerProfile = VoicePrintManager.loadOwnerProfile(this) ?: return true
+        val pcm = audioRingSnapshot(2.5f)
+        val testProfile = VoicePrintManager.extractProfile(pcm) ?: run {
+            Log.d(TAG, "Voice Lock: suara belum cukup jelas (partial=$isPartial)")
+            return false
+        }
+
+        val result = VoicePrintManager.compareProfiles(ownerProfile, testProfile)
+        val threshold = VoicePrintManager.getThreshold(this)
+        Log.d(
+            TAG,
+            "Voice Lock skor=${result.score}% (batas=$threshold%, partial=$isPartial, " +
+                "F0=${testProfile.medianF0.toInt()}Hz vs ${ownerProfile.medianF0.toInt()}Hz)"
+        )
+        return result.score >= threshold
+    }
+
     private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -147,6 +413,7 @@ class JarvisService : Service(), RecognitionListener {
                     override fun onStart(utteranceId: String?) {
                         isSpeaking = true
                         mainHandler.post {
+                            closePipeWriteOnly()
                             try {
                                 speechRecognizer?.cancel()
                             } catch (_: Exception) {
@@ -174,6 +441,7 @@ class JarvisService : Service(), RecognitionListener {
     private fun finishSpeakingAndResume() {
         cancelSpeakingWatchdog()
         isSpeaking = false
+        clearRingBuffer()
         val action = pendingAfterSpeakAction
         pendingAfterSpeakAction = null
         action?.invoke()
@@ -188,6 +456,7 @@ class JarvisService : Service(), RecognitionListener {
         isSpeaking = true
         isListeningCommand = enterCommandModeAfter
         pendingAfterSpeakAction = onFinished
+        closePipeWriteOnly()
 
         if (enterCommandModeAfter) {
             scheduleCommandTimeout()
@@ -242,7 +511,11 @@ class JarvisService : Service(), RecognitionListener {
             setRecognitionListener(this@JarvisService)
         }
 
-        recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        recognizerIntent = buildBaseRecognizerIntent()
+    }
+
+    private fun buildBaseRecognizerIntent(): Intent {
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -258,14 +531,26 @@ class JarvisService : Service(), RecognitionListener {
                 if (speechRecognizer == null) {
                     initSpeechRecognizer()
                 }
-                speechRecognizer?.startListening(recognizerIntent)
+                val intent = buildBaseRecognizerIntent()
+                if (useAudioPipe && isAudioLoopRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val readFd = createNewAudioPipe()
+                    if (readFd != null) {
+                        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
+                        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, VoicePrintManager.SAMPLE_RATE)
+                    }
+                }
+                recognizerIntent = intent
+                speechRecognizer?.startListening(intent)
             } catch (e: Exception) {
                 Log.e(TAG, "Gagal startListening: ${e.message}")
+                closePipeStreams()
                 initSpeechRecognizer()
                 mainHandler.postDelayed({
                     if (!isSpeaking) {
                         try {
-                            speechRecognizer?.startListening(recognizerIntent)
+                            speechRecognizer?.startListening(buildBaseRecognizerIntent())
                         } catch (_: Exception) {
                         }
                     }
@@ -284,10 +569,31 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
-        // 0A. Perintah senter langsung (bisa dengan atau tanpa kata "jarvis" untuk matikan senter)
+        // 0A. Perintah cek baterai langsung
+        if (isFinal && text.contains("jarvis") && isBatteryCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            tellBatteryStatus()
+            return
+        }
+
+        // 0B. Perintah cek hari & tanggal langsung
+        if (isFinal && text.contains("jarvis") && isDateCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            tellCurrentDate()
+            return
+        }
+
+        // 0C. Perintah senter langsung
         if (isFinal && text.contains("jarvis") &&
             (text.contains("hidupkan senter") || text.contains("nyalakan senter") || text.contains("buka senter"))
         ) {
+            if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
             isListeningCommand = false
@@ -296,6 +602,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         if (isFinal && (text.contains("matikan senter") || text.contains("tutup senter"))) {
+            if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
             isListeningCommand = false
@@ -303,13 +610,14 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0B. Perintah keluar aplikasi yang menyebut "jarvis"
+        // 0D. Perintah keluar aplikasi
         if (isFinal && text.contains("jarvis") &&
             (text.contains("keluar aplikasi") ||
                 text.contains("keluar dari aplikasi") ||
                 text.contains("tutup aplikasi") ||
                 text.contains("keluar app"))
         ) {
+            if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
             isListeningCommand = false
@@ -317,10 +625,11 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0C. Perintah langsung kunci HP yang menyebut "jarvis"
+        // 0E. Perintah kunci HP
         if (isFinal && text.contains("jarvis") &&
             (text.contains("matikan hp") || text.contains("kunci hp") || text.contains("kunci layar"))
         ) {
+            if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
             isListeningCommand = false
@@ -328,8 +637,9 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0D. Pertanyaan langsung tentang jam yang menyebut "jarvis"
+        // 0F. Pertanyaan jam langsung
         if (isFinal && text.contains("jarvis") && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
+            if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
             isListeningCommand = false
@@ -340,6 +650,7 @@ class JarvisService : Service(), RecognitionListener {
         // 1. Wake-Word saat layar mati / terkunci: "jarvis bangun"
         if (text.contains("jarvis bangun") || text.contains("bangun jarvis")) {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
+            if (!verifyCurrentVoice(isPartial = !isFinal)) return
             lastWakeTriggerTime = now
 
             wakeUpDeviceScreen(unlock = false)
@@ -357,6 +668,7 @@ class JarvisService : Service(), RecognitionListener {
         // 2. Wake-Word saat layar menyala: "halo jarvis"
         if (text.contains("halo jarvis") || text.contains("hallo jarvis") || text.contains("hai jarvis")) {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
+            if (!verifyCurrentVoice(isPartial = !isFinal)) return
             lastWakeTriggerTime = now
 
             if (isScreenLockedOrOff) {
@@ -376,10 +688,68 @@ class JarvisService : Service(), RecognitionListener {
         // 3. Eksekusi perintah setelah Jarvis menjawab "Siap tuan" / "Iya tuan"
         if (isListeningCommand && isFinal) {
             if (now - lastWakeTriggerTime < 900L) return
+            if (!verifyCurrentVoice(isPartial = false)) return
             cancelCommandTimeout()
             isListeningCommand = false
             executeVoiceCommand(text)
         }
+    }
+
+    private fun isBatteryCommand(text: String): Boolean {
+        return text.contains("baterai") ||
+            text.contains("batre") ||
+            text.contains("batrai") ||
+            text.contains("batere") ||
+            text.contains("daya hp")
+    }
+
+    private fun isDateCommand(text: String): Boolean {
+        return text.contains("tanggal berapa") ||
+            text.contains("hari apa") ||
+            text.contains("hari ini tanggal") ||
+            text.contains("hari dan tanggal") ||
+            text.contains("cek tanggal") ||
+            text.contains("bulan apa") ||
+            text.contains("tahun berapa")
+    }
+
+    private fun tellBatteryStatus() {
+        val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+
+        if (level < 0 || scale <= 0) {
+            speak("Maaf tuan, status baterai tidak terbaca", enterCommandModeAfter = false)
+            return
+        }
+
+        val pct = (level * 100) / scale
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+
+        val reply = when {
+            pct >= 100 && isCharging -> "Baterai sudah penuh seratus persen, Tuan"
+            isCharging -> "Sisa baterai saat ini $pct persen dan sedang diisi daya, Tuan"
+            pct <= 20 -> "Sisa baterai saat ini tinggal $pct persen, Tuan. Sebaiknya segera diisi daya"
+            else -> "Sisa baterai saat ini $pct persen, Tuan"
+        }
+        speak(reply, enterCommandModeAfter = false)
+    }
+
+    private fun tellCurrentDate() {
+        val cal = Calendar.getInstance()
+        val days = arrayOf("Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu")
+        val months = arrayOf(
+            "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+        )
+        val dayName = days[cal.get(Calendar.DAY_OF_WEEK) - 1]
+        val dayOfMonth = cal.get(Calendar.DAY_OF_MONTH)
+        val monthName = months[cal.get(Calendar.MONTH)]
+        val year = cal.get(Calendar.YEAR)
+
+        speak("Hari ini hari $dayName, tanggal $dayOfMonth $monthName $year, Tuan", enterCommandModeAfter = false)
     }
 
     private fun extractCommandAfterWakeWord(fullText: String, wakeWords: List<String>): String {
@@ -488,6 +858,8 @@ class JarvisService : Service(), RecognitionListener {
     private fun executeVoiceCommand(command: String) {
         Log.d(TAG, "Eksekusi perintah: $command")
         when {
+            isBatteryCommand(command) -> tellBatteryStatus()
+            isDateCommand(command) -> tellCurrentDate()
             command.contains("hidupkan senter") ||
                 command.contains("nyalakan senter") ||
                 command.contains("buka senter") -> {
@@ -513,15 +885,6 @@ class JarvisService : Service(), RecognitionListener {
             }
             command.contains("jam berapa") || command.contains("pukul berapa") || command.contains("sekarang jam") -> {
                 tellCurrentTime()
-            }
-            command.contains("buka hp") ||
-                command.contains("buka lockscreen") ||
-                command.contains("buka lock screen") ||
-                command.contains("buka kunci") ||
-                command.contains("buka layar") -> {
-                speak("Membuka kunci layar, Tuan", enterCommandModeAfter = false) {
-                    wakeUpDeviceScreen(unlock = true)
-                }
             }
             command.startsWith("buka ") || command.contains("buka ") -> {
                 val appQuery = command.substringAfter("buka ").trim()
@@ -611,6 +974,18 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onError(error: Int) {
         if (isSpeaking) return
+        closePipeWriteOnly()
+
+        if (useAudioPipe && (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_AUDIO)) {
+            pipeErrorCount++
+            if (pipeErrorCount >= MAX_PIPE_ERRORS) {
+                Log.w(TAG, "Google App menolak EXTRA_AUDIO_SOURCE, beralih ke mode mic standar")
+                useAudioPipe = false
+                VoicePrintManager.setPipeStatus(this, "fallback_google")
+                stopAudioEngine()
+            }
+        }
+
         val delay = when (error) {
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 800L
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 200L
@@ -620,8 +995,10 @@ class JarvisService : Service(), RecognitionListener {
     }
 
     override fun onResults(results: Bundle?) {
+        closePipeWriteOnly()
         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         if (!matches.isNullOrEmpty()) {
+            pipeErrorCount = 0
             processSpokenText(matches[0], isFinal = true)
         }
         if (!isSpeaking) {
@@ -632,6 +1009,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onPartialResults(partialResults: Bundle?) {
         val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         if (!matches.isNullOrEmpty()) {
+            pipeErrorCount = 0
             processSpokenText(matches[0], isFinal = false)
         }
     }
@@ -641,6 +1019,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onDestroy() {
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
+        stopAudioEngine()
         try {
             speechRecognizer?.destroy()
             tts?.stop()
