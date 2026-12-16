@@ -31,7 +31,7 @@ class WakeScreenActivity : AppCompatActivity() {
         } else {
             Handler(Looper.getMainLooper()).postDelayed({
                 if (!isFinishing) finish()
-            }, 2200L)
+            }, 250L)
         }
     }
 
@@ -39,35 +39,21 @@ class WakeScreenActivity : AppCompatActivity() {
         val savedPin = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
             .getString("lock_pin", "") ?: ""
 
-        if (savedPin.isNotEmpty()) {
-            JarvisAccessibilityService.enterPinOnLockscreen(savedPin)
-        }
-
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            keyguardManager.requestDismissKeyguard(
-                this,
-                object : KeyguardManager.KeyguardDismissCallback() {
-                    override fun onDismissSucceeded() {
-                        finish()
-                    }
-
-                    override fun onDismissCancelled() {
-                        finish()
-                    }
-
-                    override fun onDismissError() {
-                        finish()
-                    }
-                }
-            )
+            keyguardManager.requestDismissKeyguard(this, null)
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
         }
 
+        if (savedPin.isNotEmpty()) {
+            JarvisAccessibilityService.enterPinOnLockscreen(savedPin)
+        }
+
+        // Segera tutup activity transparan agar layar kunci & papan sandi 4 angka tampil penuh
         Handler(Looper.getMainLooper()).postDelayed({
             if (!isFinishing) finish()
-        }, 3200L)
+        }, 300L)
     }
 }
