@@ -27,33 +27,23 @@ class WakeScreenActivity : AppCompatActivity() {
 
         val shouldUnlock = intent.getBooleanExtra("UNLOCK_DEVICE", false)
         if (shouldUnlock) {
-            dismissKeyguardAndUnlock()
+            val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                keyguardManager.requestDismissKeyguard(this, null)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
+            }
+
+            JarvisAccessibilityService.unlockWithSavedPoints()
+
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!isFinishing) finish()
+            }, 1200L)
         } else {
             Handler(Looper.getMainLooper()).postDelayed({
                 if (!isFinishing) finish()
             }, 250L)
         }
-    }
-
-    private fun dismissKeyguardAndUnlock() {
-        val savedPin = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-            .getString("lock_pin", "") ?: ""
-
-        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            keyguardManager.requestDismissKeyguard(this, null)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
-        }
-
-        if (savedPin.isNotEmpty()) {
-            JarvisAccessibilityService.enterPinOnLockscreen(savedPin)
-        }
-
-        // Segera tutup activity transparan agar layar kunci & papan sandi 4 angka tampil penuh
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (!isFinishing) finish()
-        }, 300L)
     }
 }
