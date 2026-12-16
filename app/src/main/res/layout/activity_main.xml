@@ -52,14 +52,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="1. Layar Mati / Terkunci:
-    Ucapkan "Jarvis bangun" -> Layar menyala + jawab "Siap tuan"
-
-2. Layar Menyala:
-    Ucapkan "Halo Jarvis" -> Jawab "Iya tuan"
-
-3. Perintah Buka Aplikasi:
-    Setelah dijawab, ucapkan "Buka TikTok", "Buka YouTube", "Buka WhatsApp", atau nama aplikasi lain."
+                android:text="1. Layar Mati / Terkunci:\n    Ucapkan 'Jarvis bangun' -> Layar menyala + jawab 'Siap tuan'\n\n2. Layar Menyala:\n    Ucapkan 'Halo Jarvis' -> Jawab 'Iya tuan'\n\n3. Perintah Buka Aplikasi:\n    Setelah dijawab, ucapkan 'Buka TikTok', 'Buka YouTube', 'Buka WhatsApp', atau nama aplikasi lain."
                 android:textColor="#ECEFF1"
                 android:textSize="14sp"
                 android:lineSpacingExtra="4dp" />
