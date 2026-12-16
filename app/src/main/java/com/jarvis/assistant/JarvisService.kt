@@ -11,7 +11,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -36,8 +35,7 @@ class JarvisService : Service(), RecognitionListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var recognizerIntent: Intent? = null
     private var tts: TextToSpeech? = null
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
+    private var isTtsReady = false
 
     @Volatile
     private var isSpeaking = false
@@ -57,7 +55,6 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onCreate() {
         super.onCreate()
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         startForegroundJarvis()
         initTextToSpeech()
         mainHandler.post {
@@ -68,6 +65,9 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundJarvis()
+        if (!isTtsReady || tts == null) {
+            initTextToSpeech()
+        }
         if (speechRecognizer == null) {
             mainHandler.post {
                 initSpeechRecognizer()
@@ -136,9 +136,17 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
-    private fun initTextToSpeech() {
+    private fun initTextToSpeech(onReadySpeak: (() -> Unit)? = null) {
+        isTtsReady = false
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
+
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
+                isTtsReady = true
                 val res = tts?.setLanguage(Locale("id", "ID"))
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.language = Locale.getDefault()
@@ -146,7 +154,7 @@ class JarvisService : Service(), RecognitionListener {
                 tts?.setSpeechRate(1.05f)
                 tts?.setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -168,43 +176,11 @@ class JarvisService : Service(), RecognitionListener {
                         }
                     }
                 })
-            }
-        }
-    }
-
-    private fun requestAssistantAudioFocus() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(attrs)
-                    .build()
-                audioFocusRequest = req
-                audioManager?.requestAudioFocus(req)
+                onReadySpeak?.invoke()
             } else {
-                @Suppress("DEPRECATION")
-                audioManager?.requestAudioFocus(
-                    null,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-                )
+                isTtsReady = false
+                Log.e(TAG, "Inisialisasi TTS gagal dengan status: $status")
             }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun abandonAssistantAudioFocus() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager?.abandonAudioFocus(null)
-            }
-        } catch (_: Exception) {
         }
     }
 
@@ -218,7 +194,6 @@ class JarvisService : Service(), RecognitionListener {
 
     private fun finishSpeakingAndResume() {
         cancelSpeakingWatchdog()
-        abandonAssistantAudioFocus()
         isSpeaking = false
         val action = pendingAfterSpeakAction
         pendingAfterSpeakAction = null
@@ -232,7 +207,6 @@ class JarvisService : Service(), RecognitionListener {
         onFinished: (() -> Unit)? = null
     ) {
         pauseRecognizerForSpeech()
-        requestAssistantAudioFocus()
         isListeningCommand = enterCommandModeAfter
         pendingAfterSpeakAction = onFinished
 
@@ -245,8 +219,24 @@ class JarvisService : Service(), RecognitionListener {
         scheduleSpeakingWatchdog()
         val params = Bundle().apply {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
-        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY_${SystemClock.elapsedRealtime()}")
+        val utteranceId = "JARVIS_REPLY_${SystemClock.elapsedRealtime()}"
+
+        if (!isTtsReady || tts == null) {
+            initTextToSpeech {
+                tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            }
+            return
+        }
+
+        val result = tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        if (result == null || result == TextToSpeech.ERROR) {
+            Log.w(TAG, "Koneksi TTS terputus saat sleep, menyambungkan ulang...")
+            initTextToSpeech {
+                tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            }
+        }
     }
 
     private fun scheduleSpeakingWatchdog() {
@@ -334,7 +324,21 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
-        // 0A. Perintah langsung kunci HP yang menyebut "jarvis"
+        // 0A. Perintah keluar aplikasi yang menyebut "jarvis"
+        if (isFinal && text.contains("jarvis") &&
+            (text.contains("keluar aplikasi") ||
+                text.contains("keluar dari aplikasi") ||
+                text.contains("tutup aplikasi") ||
+                text.contains("keluar app"))
+        ) {
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            exitCurrentApplication()
+            return
+        }
+
+        // 0B. Perintah langsung kunci HP yang menyebut "jarvis"
         if (isFinal && text.contains("jarvis") &&
             (text.contains("matikan hp") || text.contains("kunci hp") || text.contains("kunci layar"))
         ) {
@@ -345,7 +349,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0B. Pertanyaan langsung tentang jam yang menyebut "jarvis"
+        // 0C. Pertanyaan langsung tentang jam yang menyebut "jarvis"
         if (isFinal && text.contains("jarvis") && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -359,7 +363,6 @@ class JarvisService : Service(), RecognitionListener {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             lastWakeTriggerTime = now
 
-            // Hentikan mic & nyalakan layar terlebih dahulu, tunggu 550ms agar audio stabil baru bicara
             pauseRecognizerForSpeech()
             wakeUpDeviceScreen(unlock = false)
 
@@ -372,7 +375,7 @@ class JarvisService : Service(), RecognitionListener {
                 } else {
                     speak("Siap tuan", enterCommandModeAfter = true)
                 }
-            }, 550L)
+            }, 650L)
             return
         }
 
@@ -393,7 +396,7 @@ class JarvisService : Service(), RecognitionListener {
                     } else {
                         speak("Iya tuan", enterCommandModeAfter = true)
                     }
-                }, 550L)
+                }, 650L)
             } else {
                 if (extraCommand.isNotEmpty() && isFinal) {
                     speak("Iya tuan", enterCommandModeAfter = false) {
@@ -448,6 +451,20 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun exitCurrentApplication() {
+        speak("Sudah tuan", enterCommandModeAfter = false)
+        mainHandler.postDelayed({
+            val wentHome = JarvisAccessibilityService.goHome()
+            if (!wentHome) {
+                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                startActivity(homeIntent)
+            }
+        }, 250L)
+    }
+
     private fun lockDeviceScreen() {
         speak("Siap tuan, HP telah dikunci", enterCommandModeAfter = false) {
             val locked = JarvisAccessibilityService.lockScreenNow()
@@ -474,6 +491,13 @@ class JarvisService : Service(), RecognitionListener {
     private fun executeVoiceCommand(command: String) {
         Log.d(TAG, "Eksekusi perintah: $command")
         when {
+            command.contains("keluar aplikasi") ||
+                command.contains("keluar dari aplikasi") ||
+                command.contains("tutup aplikasi") ||
+                command.contains("keluar app") ||
+                command == "keluar" -> {
+                exitCurrentApplication()
+            }
             command.contains("matikan hp") ||
                 command.contains("kunci hp") ||
                 command.contains("kunci layar") ||
@@ -611,7 +635,6 @@ class JarvisService : Service(), RecognitionListener {
     override fun onDestroy() {
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
-        abandonAssistantAudioFocus()
         try {
             speechRecognizer?.destroy()
             tts?.stop()
