@@ -29,7 +29,10 @@ class WakeScreenActivity : AppCompatActivity() {
         if (shouldUnlock) {
             dismissKeyguardAndUnlock()
         } else {
-            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 500L)
+            // Tahan 1.8 detik agar transisi window tidak memotong suara "Siap tuan"
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!isFinishing) finish()
+            }, 1800L)
         }
     }
 
@@ -64,7 +67,6 @@ class WakeScreenActivity : AppCompatActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
         }
 
-        // Pastikan activity transparan tertutup bersih setelah proses PIN selesai
         Handler(Looper.getMainLooper()).postDelayed({
             if (!isFinishing) finish()
         }, 3200L)
