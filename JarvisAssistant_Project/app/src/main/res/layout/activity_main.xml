@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0A0E17"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp"
+        android:gravity="center_horizontal">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="J.A.R.V.I.S"
+            android:textColor="#00E5FF"
+            android:textSize="34sp"
+            android:textStyle="bold"
+            android:letterSpacing="0.15" />
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center"
+            android:text="Status: Menunggu Aktivasi"
+            android:textColor="#B0BEC5"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="28dp"
+            android:background="#131A2A"
+            android:orientation="vertical"
+            android:padding="18dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Daftar Perintah Suara:"
+                android:textColor="#00E5FF"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="1. Layar Mati / Terkunci:
+    Ucapkan "Jarvis bangun" -> Layar menyala + jawab "Siap tuan"
+
+2. Layar Menyala:
+    Ucapkan "Halo Jarvis" -> Jawab "Iya tuan"
+
+3. Perintah Buka Aplikasi:
+    Setelah dijawab, ucapkan "Buka TikTok", "Buka YouTube", "Buka WhatsApp", atau nama aplikasi lain."
+                android:textColor="#ECEFF1"
+                android:textSize="14sp"
+                android:lineSpacingExtra="4dp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnGrantPermissions"
+            android:layout_width="match_parent"
+            android:layout_height="54dp"
+            android:layout_marginTop="24dp"
+            android:background="@drawable/bg_button"
+            android:text="1. Berikan Semua Izin Wajib"
+            android:textAllCaps="false"
+            android:textColor="#0A0E17"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnStartJarvis"
+            android:layout_width="match_parent"
+            android:layout_height="54dp"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_button"
+            android:text="2. Aktifkan Jarvis Background"
+            android:textAllCaps="false"
+            android:textColor="#0A0E17"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnStopJarvis"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="14dp"
+            android:backgroundTint="#263238"
+            android:text="Matikan Jarvis"
+            android:textAllCaps="false"
+            android:textColor="#CFD8DC"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:gravity="center"
+            android:text="Catatan: Setelah Jarvis aktif, aplikasi ini aman dihapus dari Recent Apps. Jarvis tetap berjalan di latar belakang."
+            android:textColor="#78909C"
+            android:textSize="12sp" />
+
+    </LinearLayout>
+</ScrollView>
