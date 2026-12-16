@@ -29,10 +29,9 @@ class WakeScreenActivity : AppCompatActivity() {
         if (shouldUnlock) {
             dismissKeyguardAndUnlock()
         } else {
-            // Tahan 1.8 detik agar transisi window tidak memotong suara "Siap tuan"
             Handler(Looper.getMainLooper()).postDelayed({
                 if (!isFinishing) finish()
-            }, 1800L)
+            }, 2200L)
         }
     }
 
