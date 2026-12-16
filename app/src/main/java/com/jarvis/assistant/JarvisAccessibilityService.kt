@@ -29,6 +29,11 @@ class JarvisAccessibilityService : AccessibilityService() {
                 false
             }
         }
+
+        fun goHome(): Boolean {
+            val service = instance ?: return false
+            return service.performGlobalAction(GLOBAL_ACTION_HOME)
+        }
     }
 
     override fun onServiceConnected() {
@@ -50,14 +55,12 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (pin.isEmpty()) return
         val handler = Handler(Looper.getMainLooper())
 
-        // Langkah 1: Jika papan PIN belum terlihat, sapu layar dari bawah ke atas dulu
         handler.postDelayed({
             if (findDigitBounds("1") == null && findDigitBounds("5") == null) {
                 performSwipeUpGesture()
             }
         }, 450L)
 
-        // Langkah 2: Ketuk setiap angka PIN menggunakan simulasi sentuhan koordinat layar
         handler.postDelayed({
             pin.forEachIndexed { index, digitChar ->
                 handler.postDelayed({
@@ -65,7 +68,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }, index * 260L)
             }
 
-            // Langkah 3: Ketuk tombol OK / Enter jika HP memerlukan konfirmasi
             handler.postDelayed({
                 tapConfirmButton()
             }, (pin.length * 260L) + 300L)
