@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
+import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,6 +20,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
+    private lateinit var etLockPin: EditText
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -37,12 +39,31 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
+        etLockPin = findViewById(R.id.etLockPin)
+        val btnSavePin = findViewById<Button>(R.id.btnSavePin)
         val btnGrantPermissions = findViewById<Button>(R.id.btnGrantPermissions)
+        val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
         val btnStartJarvis = findViewById<Button>(R.id.btnStartJarvis)
         val btnStopJarvis = findViewById<Button>(R.id.btnStopJarvis)
 
+        val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
+        etLockPin.setText(prefs.getString("lock_pin", ""))
+
+        btnSavePin.setOnClickListener {
+            val pin = etLockPin.text.toString().trim()
+            prefs.edit().putString("lock_pin", pin).apply()
+            val msg = if (pin.isEmpty()) "PIN dihapus" else "PIN lockscreen disimpan!"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            updateStatusText()
+        }
+
         btnGrantPermissions.setOnClickListener {
             requestAllRequiredPermissions()
+        }
+
+        btnAccessibility.setOnClickListener {
+            Toast.makeText(this, "Cari 'Jarvis' di Layanan Terinstal lalu aktifkan", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
         btnStartJarvis.setOnClickListener {
@@ -57,23 +78,16 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("jarvis_enabled", true)
-                .apply()
+            prefs.edit().putBoolean("jarvis_enabled", true).apply()
 
             val serviceIntent = Intent(this, JarvisService::class.java)
             ContextCompat.startForegroundService(this, serviceIntent)
             updateStatusText()
-            Toast.makeText(this, "Jarvis aktif di background! Silakan tutup/hapus recent apps.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Jarvis aktif di background!", Toast.LENGTH_LONG).show()
         }
 
         btnStopJarvis.setOnClickListener {
-            getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("jarvis_enabled", false)
-                .apply()
-
+            prefs.edit().putBoolean("jarvis_enabled", false).apply()
             stopService(Intent(this, JarvisService::class.java))
             updateStatusText()
             Toast.makeText(this, "Jarvis dimatikan.", Toast.LENGTH_SHORT).show()
@@ -116,7 +130,7 @@ class MainActivity : AppCompatActivity() {
             }
             startActivity(intent)
         } else {
-            Toast.makeText(this, "Semua izin sudah lengkap! Klik tombol 2 untuk mengaktifkan Jarvis.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Izin dasar lengkap!", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -129,18 +143,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatusText() {
+        val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
         val micOk = hasMicPermission()
         val overlayOk = Settings.canDrawOverlays(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
-        val enabled = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-            .getBoolean("jarvis_enabled", false)
+        val accessOk = JarvisAccessibilityService.instance != null
+        val pinSet = !prefs.getString("lock_pin", "").isNullOrEmpty()
+        val enabled = prefs.getBoolean("jarvis_enabled", false)
 
         val status = buildString {
             append(if (enabled) "Status Service: AKTIF DI BACKGROUND\n" else "Status Service: NONAKTIF\n")
             append("Mic: ${if (micOk) "OK" else "Belum"} | ")
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
-            append("Baterai: ${if (batteryOk) "OK" else "Belum"}")
+            append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
+            append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
+            append("PIN: ${if (pinSet) "Tersimpan" else "Kosong"}")
         }
         tvStatus.text = status
     }
