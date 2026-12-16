@@ -60,7 +60,13 @@
             android:turnScreenOn="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- Service utama Jarvis (stopWithTask="false" agar tidak mati saat Recent Apps dihapus) -->
+        <!-- Activity untuk mengatur 4 titik sandi layar kunci -->
+        <activity
+            android:name=".PinSetupActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
             android:enabled="true"
