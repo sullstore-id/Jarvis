@@ -24,6 +24,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.util.Calendar
 import java.util.Locale
 
 class JarvisService : Service(), RecognitionListener {
@@ -62,12 +63,10 @@ class JarvisService : Service(), RecognitionListener {
                 startListeningSafe(300L)
             }
         }
-        // START_STICKY memaksa Android menghidupkan ulang service jika terhenti
         return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Saat aplikasi dihapus/di-swipe dari Recent Apps, otomatis bangkitkan service lagi
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
         if (prefs.getBoolean("jarvis_enabled", true)) {
             val restartIntent = Intent(applicationContext, RestartReceiver::class.java)
@@ -239,9 +238,17 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
-        // 1. Cek Wake-Word saat layar mati / terkunci: "jarvis bangun"
+        // 0. Pertanyaan langsung tentang jam yang menyertakan nama "jarvis"
+        if (isFinal && text.contains("jarvis") && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
+            cancelCommandTimeout()
+            isListeningCommand = false
+            tellCurrentTime()
+            return
+        }
+
+        // 1. Wake-Word saat layar mati / terkunci: "jarvis bangun"
         if (text.contains("jarvis bangun") || text.contains("bangun jarvis")) {
-            wakeUpDeviceScreen()
+            wakeUpDeviceScreen(unlock = false)
             val extraCommand = extractCommandAfterWakeWord(text, listOf("jarvis bangun", "bangun jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
                 speak("Siap tuan", enterCommandModeAfter = false)
@@ -252,10 +259,10 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 2. Cek Wake-Word saat layar menyala: "halo jarvis"
+        // 2. Wake-Word saat layar menyala: "halo jarvis"
         if (text.contains("halo jarvis") || text.contains("hallo jarvis") || text.contains("hai jarvis")) {
             if (isScreenLockedOrOff) {
-                wakeUpDeviceScreen()
+                wakeUpDeviceScreen(unlock = false)
             }
             val extraCommand = extractCommandAfterWakeWord(text, listOf("halo jarvis", "hallo jarvis", "hai jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
@@ -267,7 +274,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 3. Jika Jarvis sedang menunggu perintah setelah menjawab "Siap tuan" / "Iya tuan"
+        // 3. Eksekusi perintah setelah Jarvis menjawab "Siap tuan" / "Iya tuan"
         if (isListeningCommand && isFinal) {
             cancelCommandTimeout()
             isListeningCommand = false
@@ -286,7 +293,7 @@ class JarvisService : Service(), RecognitionListener {
         return ""
     }
 
-    private fun wakeUpDeviceScreen() {
+    private fun wakeUpDeviceScreen(unlock: Boolean) {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             @Suppress("DEPRECATION")
@@ -300,6 +307,7 @@ class JarvisService : Service(), RecognitionListener {
 
             val wakeIntent = Intent(this, WakeScreenActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra("UNLOCK_DEVICE", unlock)
             }
             startActivity(wakeIntent)
         } catch (e: Exception) {
@@ -307,9 +315,34 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun tellCurrentTime() {
+        val cal = Calendar.getInstance()
+        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val hour12 = if (hour24 % 12 == 0) 12 else hour24 % 12
+
+        val timeReply = if (minute == 0) {
+            "Sekarang jam $hour12 pas, Tuan"
+        } else {
+            "Sekarang jam $hour12 lewat $minute menit, Tuan"
+        }
+        speak(timeReply, enterCommandModeAfter = false)
+    }
+
     private fun executeVoiceCommand(command: String) {
         Log.d(TAG, "Eksekusi perintah: $command")
         when {
+            command.contains("jam berapa") || command.contains("pukul berapa") || command.contains("sekarang jam") -> {
+                tellCurrentTime()
+            }
+            command.contains("buka hp") ||
+                command.contains("buka lockscreen") ||
+                command.contains("buka lock screen") ||
+                command.contains("buka kunci") ||
+                command.contains("buka layar") -> {
+                speak("Membuka kunci layar, Tuan", enterCommandModeAfter = false)
+                wakeUpDeviceScreen(unlock = true)
+            }
             command.startsWith("buka ") || command.contains("buka ") -> {
                 val appQuery = command.substringAfter("buka ").trim()
                 if (appQuery.isNotEmpty()) {
@@ -321,7 +354,6 @@ class JarvisService : Service(), RecognitionListener {
             command.contains("whatsapp") || command.contains("wa") -> openRequestedApp("whatsapp")
             command.contains("instagram") -> openRequestedApp("instagram")
             else -> {
-                // Coba cocokkan langsung nama aplikasi meskipun user tidak menyebut kata "buka"
                 openRequestedApp(command)
             }
         }
@@ -330,7 +362,6 @@ class JarvisService : Service(), RecognitionListener {
     private fun openRequestedApp(query: String) {
         val cleanQuery = query.lowercase(Locale("id", "ID")).trim()
 
-        // Daftar alias aplikasi populer
         val knownPackages = mapOf(
             "tiktok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
             "tik tok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
@@ -350,7 +381,6 @@ class JarvisService : Service(), RecognitionListener {
             "free fire" to listOf("com.dts.freefireth", "com.dts.freefiremax")
         )
 
-        // 1. Cek daftar alias dulu
         for ((key, packages) in knownPackages) {
             if (cleanQuery.contains(key)) {
                 for (pkg in packages) {
@@ -362,7 +392,6 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
 
-        // 2. Cari dinamis ke semua aplikasi terinstal di HP berdasarkan nama labelnya
         val pm = packageManager
         val installedApps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
         for (appInfo in installedApps) {
