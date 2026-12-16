@@ -24,8 +24,40 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Gunakan Mirror Google untuk Maven Central
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/mirror.gradle
+          def addMirror = { RepositoryHandler repos ->
+              try {
+                  if (repos.findByName("GoogleMavenCentralMirror") == null) {
+                      def mirror = repos.maven {
+                          name = "GoogleMavenCentralMirror"
+                          url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                      }
+                      repos.remove(mirror)
+                      repos.add(0, mirror)
+                  }
+              } catch (Throwable ignored) {}
+          }
+
+          settingsEvaluated { settings ->
+              addMirror(settings.pluginManagement.repositories)
+              addMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          allprojects {
+              addMirror(buildscript.repositories)
+              addMirror(repositories)
+              afterEvaluate {
+                  addMirror(buildscript.repositories)
+                  addMirror(repositories)
+              }
+          }
+          EOF
+
       - name: Compile menjadi APK Debug
-        run: gradle assembleDebug
+        run: gradle assembleDebug --max-workers=2
 
       - name: Upload file APK
         uses: actions/upload-artifact@v4
