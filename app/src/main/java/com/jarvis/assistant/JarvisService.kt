@@ -34,15 +34,20 @@ class JarvisService : Service(), RecognitionListener {
     private var recognizerIntent: Intent? = null
     private var tts: TextToSpeech? = null
 
+    @Volatile
     private var isSpeaking = false
     private var isListeningCommand = false
+    private var lastWakeTriggerTime = 0L
+    private var pendingAfterSpeakAction: (() -> Unit)? = null
     private var commandTimeoutRunnable: Runnable? = null
+    private var speakingWatchdogRunnable: Runnable? = null
 
     companion object {
         private const val TAG = "JarvisService"
         private const val CHANNEL_ID = "jarvis_foreground_channel"
         private const val NOTIFICATION_ID = 101
         private const val COMMAND_WINDOW_MS = 8500L
+        private const val WAKE_COOLDOWN_MS = 3500L
     }
 
     override fun onCreate() {
@@ -136,39 +141,73 @@ class JarvisService : Service(), RecognitionListener {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isSpeaking = true
-                        mainHandler.post {
-                            try {
-                                speechRecognizer?.cancel()
-                            } catch (_: Exception) {
-                            }
-                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        isSpeaking = false
-                        startListeningSafe(250L)
+                        mainHandler.post {
+                            finishSpeakingAndResume()
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        isSpeaking = false
-                        startListeningSafe(300L)
+                        mainHandler.post {
+                            finishSpeakingAndResume()
+                        }
                     }
                 })
             }
         }
     }
 
-    private fun speak(message: String, enterCommandModeAfter: Boolean) {
+    private fun finishSpeakingAndResume() {
+        cancelSpeakingWatchdog()
+        isSpeaking = false
+        val action = pendingAfterSpeakAction
+        pendingAfterSpeakAction = null
+        action?.invoke()
+        startListeningSafe(300L)
+    }
+
+    private fun speak(
+        message: String,
+        enterCommandModeAfter: Boolean,
+        onFinished: (() -> Unit)? = null
+    ) {
+        // Kunci status speaking seketika agar callback parsial berikutnya tidak memotong suara TTS
+        isSpeaking = true
         isListeningCommand = enterCommandModeAfter
+        pendingAfterSpeakAction = onFinished
+
+        try {
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {
+        }
+
         if (enterCommandModeAfter) {
             scheduleCommandTimeout()
         } else {
             cancelCommandTimeout()
         }
 
+        scheduleSpeakingWatchdog()
         val params = Bundle()
-        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY")
+        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY_${SystemClock.elapsedRealtime()}")
+    }
+
+    private fun scheduleSpeakingWatchdog() {
+        cancelSpeakingWatchdog()
+        speakingWatchdogRunnable = Runnable {
+            if (isSpeaking) {
+                Log.w(TAG, "Watchdog TTS mereset status speaking")
+                finishSpeakingAndResume()
+            }
+        }
+        mainHandler.postDelayed(speakingWatchdogRunnable!!, 4500L)
+    }
+
+    private fun cancelSpeakingWatchdog() {
+        speakingWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
     }
 
     private fun scheduleCommandTimeout() {
@@ -220,9 +259,11 @@ class JarvisService : Service(), RecognitionListener {
                 Log.e(TAG, "Gagal startListening: ${e.message}")
                 initSpeechRecognizer()
                 mainHandler.postDelayed({
-                    try {
-                        speechRecognizer?.startListening(recognizerIntent)
-                    } catch (_: Exception) {
+                    if (!isSpeaking) {
+                        try {
+                            speechRecognizer?.startListening(recognizerIntent)
+                        } catch (_: Exception) {
+                        }
                     }
                 }, 1000L)
             }
@@ -234,12 +275,25 @@ class JarvisService : Service(), RecognitionListener {
         if (text.isEmpty() || isSpeaking) return
         Log.d(TAG, "Terdeteksi (final=$isFinal): $text")
 
+        val now = SystemClock.elapsedRealtime()
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
-        // 0. Pertanyaan langsung tentang jam yang menyertakan nama "jarvis"
+        // 0A. Perintah langsung kunci HP yang menyebut "jarvis"
+        if (isFinal && text.contains("jarvis") &&
+            (text.contains("matikan hp") || text.contains("kunci hp") || text.contains("kunci layar"))
+        ) {
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            lockDeviceScreen()
+            return
+        }
+
+        // 0B. Pertanyaan langsung tentang jam yang menyebut "jarvis"
         if (isFinal && text.contains("jarvis") && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
+            lastWakeTriggerTime = now
             cancelCommandTimeout()
             isListeningCommand = false
             tellCurrentTime()
@@ -248,26 +302,34 @@ class JarvisService : Service(), RecognitionListener {
 
         // 1. Wake-Word saat layar mati / terkunci: "jarvis bangun"
         if (text.contains("jarvis bangun") || text.contains("bangun jarvis")) {
-            wakeUpDeviceScreen(unlock = false)
+            if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
+            lastWakeTriggerTime = now
+
             val extraCommand = extractCommandAfterWakeWord(text, listOf("jarvis bangun", "bangun jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
-                speak("Siap tuan", enterCommandModeAfter = false)
-                mainHandler.postDelayed({ executeVoiceCommand(extraCommand) }, 1200L)
+                speak("Siap tuan", enterCommandModeAfter = false) {
+                    executeVoiceCommand(extraCommand)
+                }
             } else {
                 speak("Siap tuan", enterCommandModeAfter = true)
             }
+            mainHandler.postDelayed({ wakeUpDeviceScreen(unlock = false) }, 150L)
             return
         }
 
         // 2. Wake-Word saat layar menyala: "halo jarvis"
         if (text.contains("halo jarvis") || text.contains("hallo jarvis") || text.contains("hai jarvis")) {
+            if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
+            lastWakeTriggerTime = now
+
             if (isScreenLockedOrOff) {
-                wakeUpDeviceScreen(unlock = false)
+                mainHandler.postDelayed({ wakeUpDeviceScreen(unlock = false) }, 150L)
             }
             val extraCommand = extractCommandAfterWakeWord(text, listOf("halo jarvis", "hallo jarvis", "hai jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
-                speak("Iya tuan", enterCommandModeAfter = false)
-                mainHandler.postDelayed({ executeVoiceCommand(extraCommand) }, 1100L)
+                speak("Iya tuan", enterCommandModeAfter = false) {
+                    executeVoiceCommand(extraCommand)
+                }
             } else {
                 speak("Iya tuan", enterCommandModeAfter = true)
             }
@@ -276,6 +338,7 @@ class JarvisService : Service(), RecognitionListener {
 
         // 3. Eksekusi perintah setelah Jarvis menjawab "Siap tuan" / "Iya tuan"
         if (isListeningCommand && isFinal) {
+            if (now - lastWakeTriggerTime < 900L) return
             cancelCommandTimeout()
             isListeningCommand = false
             executeVoiceCommand(text)
@@ -315,6 +378,15 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun lockDeviceScreen() {
+        speak("Siap tuan, HP telah dikunci", enterCommandModeAfter = false) {
+            val locked = JarvisAccessibilityService.lockScreenNow()
+            if (!locked) {
+                Log.w(TAG, "Gagal mengunci layar: pastikan Aksesibilitas Jarvis aktif")
+            }
+        }
+    }
+
     private fun tellCurrentTime() {
         val cal = Calendar.getInstance()
         val hour24 = cal.get(Calendar.HOUR_OF_DAY)
@@ -332,6 +404,13 @@ class JarvisService : Service(), RecognitionListener {
     private fun executeVoiceCommand(command: String) {
         Log.d(TAG, "Eksekusi perintah: $command")
         when {
+            command.contains("matikan hp") ||
+                command.contains("kunci hp") ||
+                command.contains("kunci layar") ||
+                command.contains("lock screen") ||
+                command.contains("lockscreen") -> {
+                lockDeviceScreen()
+            }
             command.contains("jam berapa") || command.contains("pukul berapa") || command.contains("sekarang jam") -> {
                 tellCurrentTime()
             }
@@ -340,8 +419,9 @@ class JarvisService : Service(), RecognitionListener {
                 command.contains("buka lock screen") ||
                 command.contains("buka kunci") ||
                 command.contains("buka layar") -> {
-                speak("Membuka kunci layar, Tuan", enterCommandModeAfter = false)
-                wakeUpDeviceScreen(unlock = true)
+                speak("Membuka kunci layar, Tuan", enterCommandModeAfter = false) {
+                    wakeUpDeviceScreen(unlock = true)
+                }
             }
             command.startsWith("buka ") || command.contains("buka ") -> {
                 val appQuery = command.substringAfter("buka ").trim()
@@ -430,6 +510,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onEndOfSpeech() {}
 
     override fun onError(error: Int) {
+        if (isSpeaking) return
         val delay = when (error) {
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 800L
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 200L
@@ -459,6 +540,7 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onDestroy() {
         cancelCommandTimeout()
+        cancelSpeakingWatchdog()
         try {
             speechRecognizer?.destroy()
             tts?.stop()
