@@ -180,7 +180,7 @@ object VoicePrintManager {
             }
         }
         for (i in 0 until NUM_MFCC) {
-            mfccMean[i] /= profiles.size
+            mfccMean[i] = mfccMean[i] / profiles.size.toDouble()
         }
         val validF0 = profiles.map { it.medianF0 }.filter { it > 0.0 }
         val mergedF0 = median(validF0)
