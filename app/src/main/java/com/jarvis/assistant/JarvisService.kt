@@ -10,8 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.AudioManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -35,7 +35,6 @@ class JarvisService : Service(), RecognitionListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var recognizerIntent: Intent? = null
     private var tts: TextToSpeech? = null
-    private var isTtsReady = false
 
     @Volatile
     private var isSpeaking = false
@@ -65,7 +64,7 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundJarvis()
-        if (!isTtsReady || tts == null) {
+        if (tts == null) {
             initTextToSpeech()
         }
         if (speechRecognizer == null) {
@@ -136,31 +135,23 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
-    private fun initTextToSpeech(onReadySpeak: (() -> Unit)? = null) {
-        isTtsReady = false
-        try {
-            tts?.stop()
-            tts?.shutdown()
-        } catch (_: Exception) {
-        }
-
+    private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                isTtsReady = true
                 val res = tts?.setLanguage(Locale("id", "ID"))
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.language = Locale.getDefault()
                 }
                 tts?.setSpeechRate(1.05f)
-                tts?.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isSpeaking = true
+                        mainHandler.post {
+                            try {
+                                speechRecognizer?.cancel()
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
@@ -176,19 +167,7 @@ class JarvisService : Service(), RecognitionListener {
                         }
                     }
                 })
-                onReadySpeak?.invoke()
-            } else {
-                isTtsReady = false
-                Log.e(TAG, "Inisialisasi TTS gagal dengan status: $status")
             }
-        }
-    }
-
-    private fun pauseRecognizerForSpeech() {
-        isSpeaking = true
-        try {
-            speechRecognizer?.cancel()
-        } catch (_: Exception) {
         }
     }
 
@@ -198,7 +177,7 @@ class JarvisService : Service(), RecognitionListener {
         val action = pendingAfterSpeakAction
         pendingAfterSpeakAction = null
         action?.invoke()
-        startListeningSafe(350L)
+        startListeningSafe(250L)
     }
 
     private fun speak(
@@ -206,7 +185,7 @@ class JarvisService : Service(), RecognitionListener {
         enterCommandModeAfter: Boolean,
         onFinished: (() -> Unit)? = null
     ) {
-        pauseRecognizerForSpeech()
+        isSpeaking = true
         isListeningCommand = enterCommandModeAfter
         pendingAfterSpeakAction = onFinished
 
@@ -217,37 +196,18 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         scheduleSpeakingWatchdog()
-        val params = Bundle().apply {
-            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
-        }
-        val utteranceId = "JARVIS_REPLY_${SystemClock.elapsedRealtime()}"
-
-        if (!isTtsReady || tts == null) {
-            initTextToSpeech {
-                tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            }
-            return
-        }
-
-        val result = tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-        if (result == null || result == TextToSpeech.ERROR) {
-            Log.w(TAG, "Koneksi TTS terputus saat sleep, menyambungkan ulang...")
-            initTextToSpeech {
-                tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            }
-        }
+        val params = Bundle()
+        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY_${SystemClock.elapsedRealtime()}")
     }
 
     private fun scheduleSpeakingWatchdog() {
         cancelSpeakingWatchdog()
         speakingWatchdogRunnable = Runnable {
             if (isSpeaking) {
-                Log.w(TAG, "Watchdog TTS mereset status speaking")
                 finishSpeakingAndResume()
             }
         }
-        mainHandler.postDelayed(speakingWatchdogRunnable!!, 4500L)
+        mainHandler.postDelayed(speakingWatchdogRunnable!!, 4000L)
     }
 
     private fun cancelSpeakingWatchdog() {
@@ -324,7 +284,26 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
-        // 0A. Perintah keluar aplikasi yang menyebut "jarvis"
+        // 0A. Perintah senter langsung (bisa dengan atau tanpa kata "jarvis" untuk matikan senter)
+        if (isFinal && text.contains("jarvis") &&
+            (text.contains("hidupkan senter") || text.contains("nyalakan senter") || text.contains("buka senter"))
+        ) {
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            toggleFlashlight(true)
+            return
+        }
+
+        if (isFinal && (text.contains("matikan senter") || text.contains("tutup senter"))) {
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            toggleFlashlight(false)
+            return
+        }
+
+        // 0B. Perintah keluar aplikasi yang menyebut "jarvis"
         if (isFinal && text.contains("jarvis") &&
             (text.contains("keluar aplikasi") ||
                 text.contains("keluar dari aplikasi") ||
@@ -338,7 +317,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0B. Perintah langsung kunci HP yang menyebut "jarvis"
+        // 0C. Perintah langsung kunci HP yang menyebut "jarvis"
         if (isFinal && text.contains("jarvis") &&
             (text.contains("matikan hp") || text.contains("kunci hp") || text.contains("kunci layar"))
         ) {
@@ -349,7 +328,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0C. Pertanyaan langsung tentang jam yang menyebut "jarvis"
+        // 0D. Pertanyaan langsung tentang jam yang menyebut "jarvis"
         if (isFinal && text.contains("jarvis") && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -363,19 +342,15 @@ class JarvisService : Service(), RecognitionListener {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             lastWakeTriggerTime = now
 
-            pauseRecognizerForSpeech()
             wakeUpDeviceScreen(unlock = false)
-
             val extraCommand = extractCommandAfterWakeWord(text, listOf("jarvis bangun", "bangun jarvis"))
-            mainHandler.postDelayed({
-                if (extraCommand.isNotEmpty() && isFinal) {
-                    speak("Siap tuan", enterCommandModeAfter = false) {
-                        executeVoiceCommand(extraCommand)
-                    }
-                } else {
-                    speak("Siap tuan", enterCommandModeAfter = true)
+            if (extraCommand.isNotEmpty() && isFinal) {
+                speak("Siap tuan", enterCommandModeAfter = false) {
+                    executeVoiceCommand(extraCommand)
                 }
-            }, 650L)
+            } else {
+                speak("Siap tuan", enterCommandModeAfter = true)
+            }
             return
         }
 
@@ -384,27 +359,16 @@ class JarvisService : Service(), RecognitionListener {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             lastWakeTriggerTime = now
 
-            val extraCommand = extractCommandAfterWakeWord(text, listOf("halo jarvis", "hallo jarvis", "hai jarvis"))
             if (isScreenLockedOrOff) {
-                pauseRecognizerForSpeech()
                 wakeUpDeviceScreen(unlock = false)
-                mainHandler.postDelayed({
-                    if (extraCommand.isNotEmpty() && isFinal) {
-                        speak("Iya tuan", enterCommandModeAfter = false) {
-                            executeVoiceCommand(extraCommand)
-                        }
-                    } else {
-                        speak("Iya tuan", enterCommandModeAfter = true)
-                    }
-                }, 650L)
-            } else {
-                if (extraCommand.isNotEmpty() && isFinal) {
-                    speak("Iya tuan", enterCommandModeAfter = false) {
-                        executeVoiceCommand(extraCommand)
-                    }
-                } else {
-                    speak("Iya tuan", enterCommandModeAfter = true)
+            }
+            val extraCommand = extractCommandAfterWakeWord(text, listOf("halo jarvis", "hallo jarvis", "hai jarvis"))
+            if (extraCommand.isNotEmpty() && isFinal) {
+                speak("Iya tuan", enterCommandModeAfter = false) {
+                    executeVoiceCommand(extraCommand)
                 }
+            } else {
+                speak("Iya tuan", enterCommandModeAfter = true)
             }
             return
         }
@@ -451,6 +415,39 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun toggleFlashlight(turnOn: Boolean) {
+        try {
+            val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            var targetCameraId: String? = null
+            for (id in cameraManager.cameraIdList) {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val lensFacing = chars.get(CameraCharacteristics.LENS_FACING)
+                if (hasFlash && lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                    targetCameraId = id
+                    break
+                }
+                if (hasFlash && targetCameraId == null) {
+                    targetCameraId = id
+                }
+            }
+
+            if (targetCameraId != null) {
+                cameraManager.setTorchMode(targetCameraId, turnOn)
+                if (turnOn) {
+                    speak("Siap tuan, senter dihidupkan", enterCommandModeAfter = false)
+                } else {
+                    speak("Senter dimatikan", enterCommandModeAfter = false)
+                }
+            } else {
+                speak("Maaf tuan, senter tidak ditemukan di perangkat ini", enterCommandModeAfter = false)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal mengatur senter: ${e.message}")
+            speak("Maaf tuan, gagal mengatur senter", enterCommandModeAfter = false)
+        }
+    }
+
     private fun exitCurrentApplication() {
         speak("Sudah tuan", enterCommandModeAfter = false)
         mainHandler.postDelayed({
@@ -491,6 +488,15 @@ class JarvisService : Service(), RecognitionListener {
     private fun executeVoiceCommand(command: String) {
         Log.d(TAG, "Eksekusi perintah: $command")
         when {
+            command.contains("hidupkan senter") ||
+                command.contains("nyalakan senter") ||
+                command.contains("buka senter") -> {
+                toggleFlashlight(true)
+            }
+            command.contains("matikan senter") ||
+                command.contains("tutup senter") -> {
+                toggleFlashlight(false)
+            }
             command.contains("keluar aplikasi") ||
                 command.contains("keluar dari aplikasi") ||
                 command.contains("tutup aplikasi") ||
