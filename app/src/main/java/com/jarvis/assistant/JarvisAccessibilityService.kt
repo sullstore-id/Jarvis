@@ -2,14 +2,13 @@ package com.jarvis.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.graphics.Path
-import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
 
 class JarvisAccessibilityService : AccessibilityService() {
 
@@ -17,8 +16,8 @@ class JarvisAccessibilityService : AccessibilityService() {
         private const val TAG = "JarvisAccessService"
         var instance: JarvisAccessibilityService? = null
 
-        fun enterPinOnLockscreen(pin: String) {
-            instance?.performPinUnlockSequence(pin)
+        fun unlockWithSavedPoints() {
+            instance?.performFastPointUnlock()
         }
 
         fun lockScreenNow(): Boolean {
@@ -51,187 +50,41 @@ class JarvisAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private fun performPinUnlockSequence(pin: String) {
-        if (pin.isEmpty()) return
+    private fun performFastPointUnlock() {
+        val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("pin_points_set", false)) {
+            Log.w(TAG, "Titik sandi belum diatur oleh user")
+            return
+        }
+
+        val points = mutableListOf<Pair<Float, Float>>()
+        for (i in 0 until 4) {
+            val x = prefs.getFloat("pin_x_$i", -1f)
+            val y = prefs.getFloat("pin_y_$i", -1f)
+            if (x > 0f && y > 0f) {
+                points.add(Pair(x, y))
+            }
+        }
+        if (points.size != 4) return
+
         val handler = Handler(Looper.getMainLooper())
 
-        // Langkah 1: Pastikan papan angka sandi muncul (sapu layar ke atas jika belum tampil)
+        // Tunggu 700ms sampai papan sandi selesai bergeser naik, lalu ketuk 4 titik dalam 0.15 detik
         handler.postDelayed({
-            if (findDigitBounds("1") == null && findDigitBounds("5") == null) {
-                performSwipeUpGesture()
-            }
-        }, 550L)
-
-        // Langkah 2: Ketuk setiap angka sandi 4 digit
-        handler.postDelayed({
-            pin.forEachIndexed { index, digitChar ->
+            points.forEachIndexed { index, (x, y) ->
                 handler.postDelayed({
-                    tapDigitButton(digitChar.toString())
-                }, index * 280L)
+                    fastTap(x, y)
+                }, index * 45L)
             }
-
-            // Langkah 3: Ketuk tombol OK/Enter jika layar kunci membutuhkannya
-            handler.postDelayed({
-                tapConfirmButton()
-            }, (pin.length * 280L) + 300L)
-        }, 1350L)
+        }, 700L)
     }
 
-    private fun performSwipeUpGesture() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        val metrics = resources.displayMetrics
-        val centerX = metrics.widthPixels / 2f
-        val startY = metrics.heightPixels * 0.82f
-        val endY = metrics.heightPixels * 0.25f
-
-        val path = Path().apply {
-            moveTo(centerX, startY)
-            lineTo(centerX, endY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 220L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
-    }
-
-    private fun tapDigitButton(digit: String) {
-        val bounds = findDigitBounds(digit)
-        if (bounds != null) {
-            tapScreenCoordinates(bounds.centerX().toFloat(), bounds.centerY().toFloat())
-        } else {
-            // Cadangan jika sistem HP menyembunyikan teks/ID tombol sandi di layar kunci
-            val fallback = getFallbackKeypadCoordinates(digit)
-            if (fallback != null) {
-                tapScreenCoordinates(fallback.first, fallback.second)
-            }
-        }
-    }
-
-    private fun getFallbackKeypadCoordinates(digit: String): Pair<Float, Float>? {
-        val metrics = resources.displayMetrics
-        val w = metrics.widthPixels.toFloat()
-        val h = metrics.heightPixels.toFloat()
-
-        val colLeft = w * 0.22f
-        val colCenter = w * 0.50f
-        val colRight = w * 0.78f
-
-        val row1 = h * 0.55f
-        val row2 = h * 0.65f
-        val row3 = h * 0.75f
-        val row4 = h * 0.85f
-
-        return when (digit) {
-            "1" -> Pair(colLeft, row1)
-            "2" -> Pair(colCenter, row1)
-            "3" -> Pair(colRight, row1)
-            "4" -> Pair(colLeft, row2)
-            "5" -> Pair(colCenter, row2)
-            "6" -> Pair(colRight, row2)
-            "7" -> Pair(colLeft, row3)
-            "8" -> Pair(colCenter, row3)
-            "9" -> Pair(colRight, row3)
-            "0" -> Pair(colCenter, row4)
-            else -> null
-        }
-    }
-
-    private fun tapConfirmButton() {
-        val roots = getAllWindowRoots()
-        val confirmIds = listOf("key_enter", "ok", "confirm", "enter", "done")
-        val confirmLabels = listOf("ok", "enter", "selesai", "done")
-
-        for (root in roots) {
-            val matched = findNodeRecursive(root) { node ->
-                val viewId = node.viewIdResourceName?.lowercase() ?: ""
-                val text = node.text?.toString()?.trim()?.lowercase() ?: ""
-                val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
-
-                confirmIds.any { viewId.endsWith(":id/$it") || viewId.endsWith("/$it") } ||
-                    text in confirmLabels ||
-                    desc in confirmLabels
-            }
-            if (matched != null) {
-                val rect = Rect()
-                matched.getBoundsInScreen(rect)
-                if (!rect.isEmpty) {
-                    tapScreenCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
-                    return
-                }
-            }
-        }
-    }
-
-    private fun findDigitBounds(digit: String): Rect? {
-        val roots = getAllWindowRoots()
-        val possibleIds = listOf(
-            "key$digit",
-            "key_$digit",
-            "digit_$digit",
-            "digit$digit",
-            "num$digit",
-            "num_$digit",
-            "button$digit",
-            "btn_$digit",
-            "pad_$digit"
-        )
-
-        for (root in roots) {
-            val matched = findNodeRecursive(root) { node ->
-                val viewId = node.viewIdResourceName?.lowercase() ?: ""
-                val text = node.text?.toString()?.trim() ?: ""
-                val desc = node.contentDescription?.toString()?.trim() ?: ""
-
-                val idMatch = possibleIds.any { viewId.endsWith(":id/$it") || viewId.endsWith("/$it") }
-                val textMatch = text == digit
-                val descMatch = desc == digit || desc.startsWith("$digit,") || desc.startsWith("$digit ")
-
-                (idMatch || textMatch || descMatch) && node.isVisibleToUser
-            }
-
-            if (matched != null) {
-                val rect = Rect()
-                matched.getBoundsInScreen(rect)
-                if (!rect.isEmpty && rect.width() > 10 && rect.height() > 10) {
-                    return rect
-                }
-            }
-        }
-        return null
-    }
-
-    private fun getAllWindowRoots(): List<AccessibilityNodeInfo> {
-        val list = mutableListOf<AccessibilityNodeInfo>()
-        try {
-            windows?.forEach { window ->
-                window.root?.let { list.add(it) }
-            }
-        } catch (_: Exception) {
-        }
-        if (list.isEmpty()) {
-            rootInActiveWindow?.let { list.add(it) }
-        }
-        return list
-    }
-
-    private fun findNodeRecursive(
-        node: AccessibilityNodeInfo?,
-        predicate: (AccessibilityNodeInfo) -> Boolean
-    ): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (predicate(node)) return node
-        for (i in 0 until node.childCount) {
-            val found = findNodeRecursive(node.getChild(i), predicate)
-            if (found != null) return found
-        }
-        return null
-    }
-
-    private fun tapScreenCoordinates(x: Float, y: Float) {
+    private fun fastTap(x: Float, y: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         val path = Path().apply {
             moveTo(x, y)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 15L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }
