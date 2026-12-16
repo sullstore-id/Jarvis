@@ -137,9 +137,7 @@ class MainActivity : AppCompatActivity() {
             .getBoolean("jarvis_enabled", false)
 
         val status = buildString {
-            append(if (enabled) "Status Service: AKTIF DI BACKGROUND
-" else "Status Service: NONAKTIF
-")
+            append(if (enabled) "Status Service: AKTIF DI BACKGROUND\n" else "Status Service: NONAKTIF\n")
             append("Mic: ${if (micOk) "OK" else "Belum"} | ")
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}")
