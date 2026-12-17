@@ -58,11 +58,41 @@
                 android:lineSpacingExtra="4dp" />
         </LinearLayout>
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="#131A2A"
+            android:orientation="vertical"
+            android:padding="14dp">
+
+            <Switch
+                android:id="@+id/swDynamicBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Aktifkan Dynamic Bar J.A.R.V.I.S."
+                android:textColor="#00E5FF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTestDynamicBar"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="10dp"
+                android:backgroundTint="#1E2738"
+                android:text="Tes Animasi Dynamic Bar"
+                android:textAllCaps="false"
+                android:textColor="#B8F9FF"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
         <Button
             android:id="@+id/btnUnlockSetup"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="14dp"
             android:backgroundTint="#131A2A"
             android:text="Atur Auto Unlock (Buka Kunci)"
             android:textAllCaps="false"
