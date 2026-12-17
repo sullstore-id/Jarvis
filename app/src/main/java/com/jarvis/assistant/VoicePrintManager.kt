@@ -21,7 +21,7 @@ object VoicePrintManager {
     private const val HOP_SIZE = 256
     private const val NUM_MEL = 26
     private const val NUM_MFCC = 13
-    private const val MIN_VOICED_FRAMES = 10
+    private const val MIN_VOICED_FRAMES = 8
 
     private const val PREFS_NAME = "jarvis_prefs"
     const val KEY_ENABLED = "voice_lock_enabled"
@@ -99,8 +99,8 @@ object VoicePrintManager {
             offset += HOP_SIZE
         }
         val maxRms = frameRmsList.maxOrNull() ?: 0.0
-        if (maxRms < 0.015) return null
-        val vadThreshold = max(0.014, maxRms * 0.24)
+        if (maxRms < 0.012) return null
+        val vadThreshold = max(0.012, maxRms * 0.20)
 
         val mfccSum = DoubleArray(NUM_MFCC)
         val f0Values = ArrayList<Double>()
@@ -214,42 +214,43 @@ object VoicePrintManager {
         test: VoiceProfile,
         threshold: Int = THRESHOLD_NORMAL
     ): MatchResult {
-        // 1. Jarak cepstral RMS (diperketat agar suara berbeda dalam ruangan sama turun drastis)
+        // 1. Jarak cepstral RMS (seimbang: tahan variasi kalimat pemilik, tetap beda jauh untuk orang lain)
         var sqDiff = 0.0
         for (i in 0 until NUM_MFCC) {
             val d = owner.mfccMean[i] - test.mfccMean[i]
             sqDiff += d * d
         }
         val rmsCepDist = sqrt(sqDiff / NUM_MFCC.toDouble())
-        val cepstral = exp(-(rmsCepDist * rmsCepDist) / 5.5).coerceIn(0.0, 1.0)
+        val cepstral = exp(-(rmsCepDist * rmsCepDist) / 10.5).coerceIn(0.0, 1.0)
 
-        // 2. Cosine similarity MFCC (lantai 0.70 agar tidak mudah lolos)
+        // 2. Cosine similarity MFCC
         val rawCos = cosineSimilarity(owner.mfccMean, test.mfccMean).coerceIn(-1.0, 1.0)
-        val cosNorm = ((rawCos - 0.70) / 0.30).coerceIn(0.0, 1.0)
+        val cosNorm = ((rawCos - 0.55) / 0.45).coerceIn(0.0, 1.0)
 
-        // 3. Kemiripan nada dasar (F0) + gerbang batas selisih semitone
+        // 3. Kemiripan nada dasar (F0) + batas semitone yang lebih natural
         val hasPitch = owner.medianF0 > 0.0 && test.medianF0 > 0.0
         val semitones = if (hasPitch) abs(12.0 * log2(test.medianF0 / owner.medianF0)) else 0.0
         val maxAllowedSemitones = when {
-            threshold >= THRESHOLD_STRICT -> 3.2
-            threshold >= THRESHOLD_NORMAL -> 4.2
-            else -> 5.5
+            threshold >= THRESHOLD_STRICT -> 5.5
+            threshold >= THRESHOLD_NORMAL -> 6.5
+            else -> 8.0
         }
         val pitchBlocked = hasPitch && semitones > maxAllowedSemitones
         val pitch = if (hasPitch) {
-            (1.0 - (semitones / 6.0)).coerceIn(0.0, 1.0)
+            (1.0 - (semitones / 9.0)).coerceIn(0.0, 1.0)
         } else {
             0.0
         }
 
         // 4. Kemiripan kecerahan suara (spectral centroid)
         val relCentroidDiff = abs(test.centroidHz - owner.centroidHz) / max(owner.centroidHz, 200.0)
-        val centroid = (1.0 - (relCentroidDiff / 0.65)).coerceIn(0.0, 1.0)
+        val centroid = (1.0 - (relCentroidDiff / 0.75)).coerceIn(0.0, 1.0)
 
+        // Total bobot = 1.00 di kedua kondisi
         val finalFraction = if (hasPitch) {
-            (cepstral * 0.35) + (cosNorm * 0.20) + (pitch * 0.35) + (centroid * 0.10)
+            (cepstral * 0.40) + (cosNorm * 0.25) + (pitch * 0.25) + (centroid * 0.10)
         } else {
-            (cepstral * 0.45) + (cosNorm * 0.25) + (centroid * 0.10)
+            (cepstral * 0.50) + (cosNorm * 0.35) + (centroid * 0.15)
         }
 
         return MatchResult(
