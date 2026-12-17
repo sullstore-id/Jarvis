@@ -26,6 +26,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var overlayController: UnlockOverlayController? = null
+    private var waCallOverlayController: WaCallOverlayController? = null
 
     @Volatile
     private var isUnlockRunning = false
@@ -55,8 +56,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         var contactClickAttempts: Int = 0,
         var useTapFallbackContact: Boolean = false,
         var waitChatPolls: Int = 0,
+        var headerCleared: Boolean = false,
         var callIconAttempts: Int = 0,
         var useTapFallbackCallIcon: Boolean = false,
+        var manualCallTapped: Boolean = false,
+        var manualConfirmTapped: Boolean = false,
         var chooserClicks: Int = 0,
         var confirmClicks: Int = 0,
         var useTapFallbackConfirm: Boolean = false,
@@ -102,8 +106,8 @@ class JarvisAccessibilityService : AccessibilityService() {
         private const val STAGE_WA_PICK_CHAT = 2
         private const val STAGE_WA_CLICK_CALL_ICON = 3
         private const val STAGE_WA_CONFIRM_CALL = 4
-        private const val WA_CALL_TIMEOUT_FULL_MS = 18500L
-        private const val WA_CALL_TIMEOUT_CONFIRM_MS = 9500L
+        private const val WA_CALL_TIMEOUT_FULL_MS = 20000L
+        private const val WA_CALL_TIMEOUT_CONFIRM_MS = 10000L
 
         private const val AUTO_SCROLL_POLL_MS = 380L
         private const val AUTO_SCROLL_COOLDOWN_MS = 2300L
@@ -212,6 +216,27 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
+        fun showWaCallOverlay() {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                if (svc.waCallOverlayController == null) {
+                    svc.waCallOverlayController = WaCallOverlayController(svc)
+                }
+                svc.waCallOverlayController?.show()
+            }
+        }
+
+        fun hideWaCallOverlay() {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                svc.waCallOverlayController?.hide()
+            }
+        }
+
+        fun isWaCallOverlayShowing(): Boolean {
+            return instance?.waCallOverlayController?.isOverlayShowing() == true
+        }
+
         fun runAutoUnlock(
             includeWakeDelay: Boolean,
             onFinished: ((Boolean, String) -> Unit)? = null
@@ -265,6 +290,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         overlayController = UnlockOverlayController(this)
+        waCallOverlayController = WaCallOverlayController(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -276,6 +302,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         stopAutoSearchSession()
         stopWhatsAppCallSession()
         overlayController?.hide()
+        waCallOverlayController?.hide()
         DynamicBarController.onAccessibilityServiceStopping()
         instance = null
         return super.onUnbind(intent)
@@ -286,6 +313,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         stopAutoSearchSession()
         stopWhatsAppCallSession()
         overlayController?.hide()
+        waCallOverlayController?.hide()
         DynamicBarController.onAccessibilityServiceStopping()
         mainHandler.removeCallbacksAndMessages(null)
         instance = null
@@ -296,6 +324,17 @@ class JarvisAccessibilityService : AccessibilityService() {
         executeAutoUnlock(includeWakeDelay = false, fromOverlay = true, onFinished = null)
     }
 
+    fun dispatchSingleTap(x: Float, y: Float, durationMs: Long = 80L): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val (w, h) = getRealScreenSize()
+        val cx = x.coerceIn(1f, (w - 1).toFloat())
+        val cy = y.coerceIn(1f, (h - 1).toFloat())
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(40L, 400L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, mainHandler)
+    }
+
     // ==================== WHATSAPP AUTO CALL AUTOMATION ====================
 
     private fun startWhatsAppCallSession(
@@ -304,6 +343,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         isVideo: Boolean,
         startAtConfirmOnly: Boolean
     ) {
+        waCallOverlayController?.hide()
         stopAutoSearchSession()
         stopWhatsAppCallSession()
         activeWaCall = PendingWhatsAppCall(
@@ -364,7 +404,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         val activePkg = root.packageName?.toString() ?: ""
 
         if (activePkg != session.targetPackage) {
-            // Tangani chooser Android / dialog aplikasi Kontak yang menawarkan WhatsApp
             if (isSystemChooserOrContactDialog(activePkg) && session.chooserClicks < 3) {
                 val chooserBtn = findSystemWhatsAppChooserButton(nodes, session.targetPackage)
                 if (chooserBtn != null) {
@@ -372,11 +411,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                     Log.d(TAG, "Klik chooser sistem ($activePkg): ok=$clicked")
                     if (clicked) {
                         session.chooserClicks++
-                        DynamicBarController.show(
-                            this,
-                            "Memilih WhatsApp...",
-                            DynamicBarController.STATE_LISTENING
-                        )
                         scheduleNextWaCallPoll(850L)
                         return
                     }
@@ -390,12 +424,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (isWhatsAppCallScreenActive(nodes)) {
             Log.d(TAG, "Layar panggilan WA aktif ke ${session.contactName}, watcher berhenti.")
             stopWhatsAppCallSession()
-            DynamicBarController.show(
-                this,
-                "Memanggil ${session.contactName}...",
-                DynamicBarController.STATE_LISTENING
-            )
-            DynamicBarController.hideWithDelay(1600L)
             return
         }
 
@@ -472,16 +500,14 @@ class JarvisAccessibilityService : AccessibilityService() {
                         "Klik hasil kontak WA '${session.contactName}' (tap=${session.useTapFallbackContact}): ok=$clicked"
                     )
                     if (clicked) {
+                        // Sembunyikan Dynamic Bar agar tidak menutupi ikon Telepon / VC di header chat WA
+                        DynamicBarController.hideImmediate()
                         session.contactClickAttempts++
                         session.useTapFallbackContact = true
                         session.stage = STAGE_WA_CLICK_CALL_ICON
                         session.waitChatPolls = 0
-                        DynamicBarController.show(
-                            this,
-                            "Ketemu! Membuka ${session.contactName}...",
-                            DynamicBarController.STATE_LISTENING
-                        )
-                        scheduleNextWaCallPoll(950L)
+                        session.headerCleared = false
+                        scheduleNextWaCallPoll(900L)
                         return
                     }
                 }
@@ -501,7 +527,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
 
             STAGE_WA_CLICK_CALL_ICON -> {
-                // Jika pop-up konfirmasi/menu panggilan sudah kebuka, langsung pindah ke konfirmasi
                 if (findWaCallConfirmOrMenuButton(nodes, screenH, session.isVideo) != null) {
                     session.stage = STAGE_WA_CONFIRM_CALL
                     session.confirmPolls = 0
@@ -518,23 +543,53 @@ class JarvisAccessibilityService : AccessibilityService() {
                     return
                 }
 
+                val waCfg = WaCallConfigManager.loadConfig(this)
+
+                // Pastikan Dynamic Bar benar-benar hilang & transisi buka chat selesai sebelum mengetuk header
+                DynamicBarController.hideImmediate()
+                if (!session.headerCleared) {
+                    session.headerCleared = true
+                    scheduleNextWaCallPoll(waCfg.tapDelayMs)
+                    return
+                }
+
+                // PRIORITAS 1: Titik klik manual (Auto Clicker) yang dipasang pengguna
+                val hasManualPoint = waCfg.enabled && (
+                    (session.isVideo && waCfg.hasVideoPoint()) ||
+                        (!session.isVideo && waCfg.hasVoicePoint())
+                    )
+
+                if (hasManualPoint && session.callIconAttempts < 2) {
+                    val tx = if (session.isVideo) waCfg.videoX else waCfg.voiceX
+                    val ty = if (session.isVideo) waCfg.videoY else waCfg.voiceY
+                    val tapped = dispatchSingleTap(tx, ty, waCfg.tapDurationMs)
+                    Log.d(
+                        TAG,
+                        "Auto-Clicker WA manual (video=${session.isVideo}) di ($tx, $ty): ok=$tapped"
+                    )
+                    if (tapped) {
+                        session.callIconAttempts++
+                        session.manualCallTapped = true
+                        session.stage = STAGE_WA_CONFIRM_CALL
+                        session.confirmPolls = 0
+                        scheduleNextWaCallPoll(waCfg.confirmDelayMs)
+                        return
+                    }
+                }
+
+                // PRIORITAS 2 (Cadangan): Cari node ikon telepon/VC otomatis
                 val callIcon = findWaCallIcon(nodes, screenW, screenH, session.isVideo)
                 if (callIcon != null && session.callIconAttempts < 3) {
                     val clicked = performClickOrTap(callIcon, forceTap = session.useTapFallbackCallIcon)
                     Log.d(
                         TAG,
-                        "Klik ikon telepon WA (video=${session.isVideo}, tap=${session.useTapFallbackCallIcon}): ok=$clicked"
+                        "Klik ikon telepon WA otomatis (video=${session.isVideo}, tap=${session.useTapFallbackCallIcon}): ok=$clicked"
                     )
                     if (clicked) {
                         session.callIconAttempts++
                         session.useTapFallbackCallIcon = true
                         session.stage = STAGE_WA_CONFIRM_CALL
                         session.confirmPolls = 0
-                        DynamicBarController.show(
-                            this,
-                            "Klik ikon telepon...",
-                            DynamicBarController.STATE_LISTENING
-                        )
                         scheduleNextWaCallPoll(750L)
                         return
                     }
@@ -544,6 +599,31 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
 
             STAGE_WA_CONFIRM_CALL -> {
+                val waCfg = WaCallConfigManager.loadConfig(this)
+
+                // Jika pengguna mengaktifkan titik ke-3 (OK konfirmasi pop-up)
+                if (waCfg.enabled &&
+                    waCfg.confirmEnabled &&
+                    waCfg.hasConfirmPoint() &&
+                    !session.manualConfirmTapped
+                ) {
+                    val tappedOk = dispatchSingleTap(
+                        waCfg.confirmX,
+                        waCfg.confirmY,
+                        waCfg.tapDurationMs
+                    )
+                    Log.d(
+                        TAG,
+                        "Auto-Clicker WA konfirmasi OK di (${waCfg.confirmX}, ${waCfg.confirmY}): ok=$tappedOk"
+                    )
+                    if (tappedOk) {
+                        session.manualConfirmTapped = true
+                        scheduleNextWaCallPoll(850L)
+                        return
+                    }
+                }
+
+                // Deteksi otomatis dialog / BottomSheet konfirmasi panggilan
                 val confirmBtn = findWaCallConfirmOrMenuButton(nodes, screenH, session.isVideo)
                 if (confirmBtn != null && session.confirmClicks < 3) {
                     val clicked = performClickOrTap(confirmBtn, forceTap = session.useTapFallbackConfirm)
@@ -554,49 +634,41 @@ class JarvisAccessibilityService : AccessibilityService() {
                     if (clicked) {
                         session.confirmClicks++
                         session.useTapFallbackConfirm = true
-                        DynamicBarController.show(
-                            this,
-                            "Konfirmasi Panggil...",
-                            DynamicBarController.STATE_LISTENING
-                        )
                         scheduleNextWaCallPoll(750L)
                         return
                     }
                 }
 
-                // Jika Jalur 1 langsung masuk halaman chat/info kontak (tanpa pop-up), klik ikon telepon otomatis
+                // Jika Jalur 1 langsung membuka halaman chat/info kontak (tanpa pop-up), arahkan ke tahap klik
                 if (session.startAtConfirmOnly &&
                     session.confirmClicks == 0 &&
                     session.callIconAttempts < 2 &&
                     isInsideWhatsAppChatOrContact(nodes, screenH)
                 ) {
                     session.stage = STAGE_WA_CLICK_CALL_ICON
+                    session.headerCleared = false
                     session.waitChatPolls = 0
-                    scheduleNextWaCallPoll(350L)
+                    scheduleNextWaCallPoll(300L)
                     return
                 }
 
-                // Jika klik ikon telepon pertama belum memunculkan dialog, ulangi dengan tap koordinat
+                // Jika ketukan pertama belum meninggalkan halaman chat, ulangi 1x lagi
                 if (!session.startAtConfirmOnly &&
                     session.confirmClicks == 0 &&
+                    !session.manualConfirmTapped &&
                     session.callIconAttempts == 1 &&
                     session.confirmPolls >= 2 &&
                     isInsideWhatsAppChatOrContact(nodes, screenH)
                 ) {
                     session.stage = STAGE_WA_CLICK_CALL_ICON
+                    session.headerCleared = true
                     scheduleNextWaCallPoll(300L)
                     return
                 }
 
                 session.confirmPolls++
-                if (session.confirmPolls >= 8) {
+                if (session.confirmPolls >= 5) {
                     stopWhatsAppCallSession()
-                    DynamicBarController.show(
-                        this,
-                        "Tombol Panggil tidak terdeteksi.",
-                        DynamicBarController.STATE_LISTENING
-                    )
-                    DynamicBarController.hideWithDelay(1800L)
                     return
                 }
                 scheduleNextWaCallPoll(650L)
@@ -688,6 +760,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                 combined.contains("tutup telepon") || combined.contains("hang up") ||
                 combined.contains("bisukan") || combined.contains("unmute") ||
                 combined.contains("pengeras suara") ||
+                combined.contains("balik kamera") || combined.contains("flip camera") ||
+                combined.contains("matikan kamera") || combined.contains("turn off camera") ||
                 id.contains("call_control") || id.contains("end_call_btn") ||
                 id.contains("mute_btn") || id.contains("speaker_btn") ||
                 id.contains("audio_route")
@@ -998,7 +1072,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             var score = 0
 
             if (hasCancelDialog) {
-                // Dialog atau BottomSheet konfirmasi panggilan: cari tombol positif
                 if (isVideo) {
                     if (txt.contains("panggilan video") || txt.contains("video call") || txt == "video") {
                         score = 135
@@ -1025,7 +1098,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                     }
                 }
             } else {
-                // Menu pilihan suara/video (termasuk BottomSheet di bagian bawah layar)
                 if (isVideo) {
                     if (txt.contains("panggilan video") || txt.contains("video call") ||
                         desc.contains("panggilan video") || desc.contains("video call")
@@ -1136,10 +1208,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         val (w, h) = getRealScreenSize()
         val cx = (w * 0.48f).coerceIn(1f, (w - 1).toFloat())
         val cy = (h * 0.48f).coerceIn(1f, (h - 1).toFloat())
-        val path = Path().apply { moveTo(cx, cy) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, mainHandler)
+        return dispatchSingleTap(cx, cy, 55L)
     }
 
     private fun sendMediaPlayPauseKey(): Boolean {
@@ -1328,7 +1397,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             val justLooped = movedEnough && autoScroll.maxRatioSeen >= 0.78f && ratio <= 0.22f && elapsed >= 2500L
 
             if (justLooped || (reachedEnd && (ratio >= 0.985f || autoScroll.endConfirmCount >= 1))) {
-                Log.d(TAG, "Auto Scroll trigger (SeekBar) di $activePkg: ratio=$ratio, max=${autoScroll.maxRatioSeen}, min=${autoScroll.minRatioSeen}")
                 triggerAutoScrollNext(now, "Video habis → Lanjut")
                 scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
                 return
@@ -1358,7 +1426,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             val justLooped = movedEnough && autoScroll.maxTimerSecSeen >= totalSec - 2 && curSec <= 1 && elapsed >= 2500L
 
             if (reachedEnd || justLooped) {
-                Log.d(TAG, "Auto Scroll trigger (Timestamp) di $activePkg: $curSec/$totalSec")
                 triggerAutoScrollNext(now, "Video habis → Lanjut")
                 scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
                 return
@@ -1529,6 +1596,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     // ==================== AUTO SEARCH AUTOMATION ====================
 
     private fun startAutoSearchSession(targetPackage: String, query: String, appHint: String) {
+        waCallOverlayController?.hide()
         stopWhatsAppCallSession()
         stopAutoSearchSession()
         activeSearch = PendingSearch(
@@ -1627,7 +1695,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val triggerRect = Rect()
                     trigger.getBoundsInScreen(triggerRect)
                     val clicked = performClickOnNode(trigger)
-                    Log.d(TAG, "Klik pemicu cari ke-${session.clicksDone + 1} di ${session.targetPackage}: ok=$clicked rect=$triggerRect")
                     if (clicked) {
                         session.clicksDone++
                         session.lastClickRect = triggerRect
@@ -1645,7 +1712,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             val submitBtn = findTopSubmitButton(nodes, screenH, session.typedEditRect)
             if (submitBtn != null) {
                 val clicked = performClickOnNode(submitBtn)
-                Log.d(TAG, "Klik tombol submit Cari di ${session.targetPackage}: ok=$clicked")
                 if (clicked) {
                     stopAutoSearchSession()
                     DynamicBarController.updateSubtitle("Selesai mencari!")
@@ -1661,7 +1727,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                 false
             }
             if (imeSubmitted) {
-                Log.d(TAG, "Submit via ACTION_IME_ENTER berhasil di ${session.targetPackage}")
                 stopAutoSearchSession()
                 DynamicBarController.updateSubtitle("Selesai mencari!")
                 DynamicBarController.hideWithDelay(1800L)
@@ -1908,19 +1973,10 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     private fun tapNodeCenter(node: AccessibilityNodeInfo): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val rect = Rect()
         node.getBoundsInScreen(rect)
         if (rect.width() <= 0 || rect.height() <= 0) return false
-
-        val (w, h) = getRealScreenSize()
-        val cx = rect.centerX().toFloat().coerceIn(1f, (w - 1).toFloat())
-        val cy = rect.centerY().toFloat().coerceIn(1f, (h - 1).toFloat())
-
-        val path = Path().apply { moveTo(cx, cy) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 80L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, mainHandler)
+        return dispatchSingleTap(rect.centerX().toFloat(), rect.centerY().toFloat(), 80L)
     }
 
     // ==================== AUTO UNLOCK ====================
