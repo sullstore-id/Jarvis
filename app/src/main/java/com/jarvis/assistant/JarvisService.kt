@@ -264,7 +264,6 @@ class JarvisService : Service(), RecognitionListener {
                     val readCount = recorder.read(shortBuf, 0, shortBuf.size)
                     if (readCount > 0) {
                         if (!isSpeaking) {
-                            // Hitung level suara real-time untuk equalizer Dynamic Bar
                             var sumSq = 0.0
                             for (i in 0 until readCount) {
                                 val norm = shortBuf[i] / 32768.0
@@ -624,7 +623,7 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
-        // 0. Perintah Auto Unlock langsung: "Jarvis buka kunci" / "Jarvis buka HP"
+        // 0. Perintah Auto Unlock langsung
         if (isFinal && text.contains("jarvis") && isUnlockCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
@@ -632,6 +631,19 @@ class JarvisService : Service(), RecognitionListener {
             isListeningCommand = false
             performVoiceUnlock(isScreenLockedOrOff)
             return
+        }
+
+        // 0*. Perintah Auto Search langsung: "Jarvis cari ... di TikTok / Google / IG / Maps / dll"
+        if (isFinal && text.contains("jarvis")) {
+            val searchReq = AutoSearchManager.parseCommand(this, text)
+            if (searchReq != null) {
+                if (!verifyCurrentVoice(isPartial = false)) return
+                lastWakeTriggerTime = now
+                cancelCommandTimeout()
+                isListeningCommand = false
+                performVoiceSearch(searchReq, isScreenLockedOrOff)
+                return
+            }
         }
 
         // 0A. Perintah cek baterai langsung
@@ -764,6 +776,16 @@ class JarvisService : Service(), RecognitionListener {
             isListeningCommand = false
             executeVoiceCommand(text)
         }
+    }
+
+    private fun performVoiceSearch(req: AutoSearchManager.SearchRequest, isScreenLockedOrOff: Boolean) {
+        if (isScreenLockedOrOff) {
+            wakeUpDeviceScreen(unlock = false)
+            speak("Buka kunci layar dulu ya tuan sebelum mencari di ${req.displayName}", enterCommandModeAfter = false)
+            return
+        }
+        val reply = AutoSearchManager.executeSearch(this, req)
+        speak(reply, enterCommandModeAfter = false)
     }
 
     private fun isUnlockCommand(text: String): Boolean {
@@ -971,8 +993,18 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
+        if (isUnlockCommand(command)) {
+            performVoiceUnlock(isScreenLockedOrOff)
+            return
+        }
+
+        val searchReq = AutoSearchManager.parseCommand(this, command)
+        if (searchReq != null) {
+            performVoiceSearch(searchReq, isScreenLockedOrOff)
+            return
+        }
+
         when {
-            isUnlockCommand(command) -> performVoiceUnlock(isScreenLockedOrOff)
             isBatteryCommand(command) -> tellBatteryStatus()
             isDateCommand(command) -> tellCurrentDate()
             command.contains("hidupkan senter") ||
