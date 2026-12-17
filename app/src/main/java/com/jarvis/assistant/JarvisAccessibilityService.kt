@@ -42,6 +42,22 @@ class JarvisAccessibilityService : AccessibilityService() {
         var typedEditRect: Rect? = null
     )
 
+    private data class PendingWhatsAppCall(
+        val targetPackage: String,
+        val contactName: String,
+        val isVideo: Boolean,
+        val startAtConfirmOnly: Boolean,
+        val startedAtMs: Long,
+        var stage: Int,
+        var searchClicks: Int = 0,
+        var typedEditBottom: Int = 0,
+        var searchResultPolls: Int = 0,
+        var contactClickAttempts: Int = 0,
+        var waitChatPolls: Int = 0,
+        var confirmClicks: Int = 0,
+        var confirmPolls: Int = 0
+    )
+
     private data class AutoScrollState(
         var enabled: Boolean = false,
         var fallbackTimerSec: Int = 0,
@@ -64,6 +80,9 @@ class JarvisAccessibilityService : AccessibilityService() {
     private var activeSearch: PendingSearch? = null
     private var searchPollRunnable: Runnable? = null
 
+    private var activeWaCall: PendingWhatsAppCall? = null
+    private var waCallPollRunnable: Runnable? = null
+
     private val autoScroll = AutoScrollState()
     private var autoScrollRunnable: Runnable? = null
 
@@ -72,6 +91,15 @@ class JarvisAccessibilityService : AccessibilityService() {
         private const val STAGE_FIND_OR_TYPE = 0
         private const val STAGE_SUBMIT = 1
         private const val SEARCH_TIMEOUT_MS = 13500L
+
+        private const val STAGE_WA_OPEN_SEARCH = 0
+        private const val STAGE_WA_TYPE_CONTACT = 1
+        private const val STAGE_WA_PICK_CHAT = 2
+        private const val STAGE_WA_CLICK_CALL_ICON = 3
+        private const val STAGE_WA_CONFIRM_CALL = 4
+        private const val WA_CALL_TIMEOUT_FULL_MS = 16500L
+        private const val WA_CALL_TIMEOUT_CONFIRM_MS = 6000L
+
         private const val AUTO_SCROLL_POLL_MS = 380L
         private const val AUTO_SCROLL_COOLDOWN_MS = 2300L
 
@@ -207,6 +235,25 @@ class JarvisAccessibilityService : AccessibilityService() {
                 svc.stopAutoSearchSession()
             }
         }
+
+        fun scheduleWhatsAppCall(
+            targetPackage: String,
+            contactName: String,
+            isVideo: Boolean,
+            startAtConfirmOnly: Boolean
+        ) {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                svc.startWhatsAppCallSession(targetPackage, contactName, isVideo, startAtConfirmOnly)
+            }
+        }
+
+        fun cancelWhatsAppCall() {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                svc.stopWhatsAppCallSession()
+            }
+        }
     }
 
     override fun onServiceConnected() {
@@ -222,6 +269,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         disableAutoScrollInternal()
         stopAutoSearchSession()
+        stopWhatsAppCallSession()
         overlayController?.hide()
         DynamicBarController.onAccessibilityServiceStopping()
         instance = null
@@ -231,6 +279,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         disableAutoScrollInternal()
         stopAutoSearchSession()
+        stopWhatsAppCallSession()
         overlayController?.hide()
         DynamicBarController.onAccessibilityServiceStopping()
         mainHandler.removeCallbacksAndMessages(null)
@@ -240,6 +289,564 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun runAutoUnlockFromOverlay() {
         executeAutoUnlock(includeWakeDelay = false, fromOverlay = true, onFinished = null)
+    }
+
+    // ==================== WHATSAPP AUTO CALL AUTOMATION ====================
+
+    private fun startWhatsAppCallSession(
+        targetPackage: String,
+        contactName: String,
+        isVideo: Boolean,
+        startAtConfirmOnly: Boolean
+    ) {
+        stopAutoSearchSession()
+        stopWhatsAppCallSession()
+        activeWaCall = PendingWhatsAppCall(
+            targetPackage = targetPackage,
+            contactName = contactName,
+            isVideo = isVideo,
+            startAtConfirmOnly = startAtConfirmOnly,
+            startedAtMs = SystemClock.elapsedRealtime(),
+            stage = if (startAtConfirmOnly) STAGE_WA_CONFIRM_CALL else STAGE_WA_OPEN_SEARCH
+        )
+        val initialDelay = if (startAtConfirmOnly) 550L else 950L
+        scheduleNextWaCallPoll(initialDelay)
+    }
+
+    private fun stopWhatsAppCallSession() {
+        waCallPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        waCallPollRunnable = null
+        activeWaCall = null
+    }
+
+    private fun scheduleNextWaCallPoll(delayMs: Long) {
+        waCallPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        waCallPollRunnable = Runnable {
+            waCallPollRunnable = null
+            processWhatsAppCallStep()
+        }
+        mainHandler.postDelayed(waCallPollRunnable!!, delayMs)
+    }
+
+    private fun processWhatsAppCallStep() {
+        val session = activeWaCall ?: return
+        val maxTimeout = if (session.startAtConfirmOnly) {
+            WA_CALL_TIMEOUT_CONFIRM_MS
+        } else {
+            WA_CALL_TIMEOUT_FULL_MS
+        }
+        val elapsed = SystemClock.elapsedRealtime() - session.startedAtMs
+        if (elapsed > maxTimeout) {
+            Log.w(TAG, "Auto call WA timeout di stage=${session.stage}")
+            stopWhatsAppCallSession()
+            if (!session.startAtConfirmOnly) {
+                DynamicBarController.show(
+                    this,
+                    "Gagal menelepon ${session.contactName} otomatis.",
+                    DynamicBarController.STATE_LISTENING
+                )
+                DynamicBarController.hideWithDelay(1900L)
+            }
+            return
+        }
+
+        val root = rootInActiveWindow
+        if (root == null) {
+            scheduleNextWaCallPoll(550L)
+            return
+        }
+
+        val activePkg = root.packageName?.toString() ?: ""
+        if (activePkg != session.targetPackage) {
+            scheduleNextWaCallPoll(550L)
+            return
+        }
+
+        val (screenW, screenH) = getRealScreenSize()
+        val nodes = collectVisibleNodes(root, maxNodes = 260)
+
+        // Pengaman utama: jika layar panggilan aktif sudah terbuka, langsung hentikan!
+        if (isWhatsAppCallScreenActive(nodes)) {
+            Log.d(TAG, "Layar panggilan WA aktif ke ${session.contactName}, watcher berhenti.")
+            stopWhatsAppCallSession()
+            DynamicBarController.show(
+                this,
+                "Memanggil ${session.contactName}...",
+                DynamicBarController.STATE_LISTENING
+            )
+            DynamicBarController.hideWithDelay(1600L)
+            return
+        }
+
+        when (session.stage) {
+            STAGE_WA_OPEN_SEARCH -> {
+                // Kalau kolom cari WA sudah terbuka, langsung ketik
+                if (findWaSearchEditText(nodes, screenH) != null) {
+                    session.stage = STAGE_WA_TYPE_CONTACT
+                    scheduleNextWaCallPoll(250L)
+                    return
+                }
+
+                if (session.searchClicks < 3) {
+                    val trigger = findWaSearchTrigger(nodes, screenW, screenH)
+                    if (trigger != null && performClickOnNode(trigger)) {
+                        session.searchClicks++
+                        session.stage = STAGE_WA_TYPE_CONTACT
+                        DynamicBarController.show(
+                            this,
+                            "Mencari ${session.contactName}...",
+                            DynamicBarController.STATE_LISTENING
+                        )
+                        scheduleNextWaCallPoll(800L)
+                        return
+                    }
+                }
+                scheduleNextWaCallPoll(650L)
+            }
+
+            STAGE_WA_TYPE_CONTACT -> {
+                val editNode = findWaSearchEditText(nodes, screenH)
+                if (editNode == null) {
+                    if (session.searchClicks < 3) {
+                        session.stage = STAGE_WA_OPEN_SEARCH
+                    }
+                    scheduleNextWaCallPoll(600L)
+                    return
+                }
+
+                val editRect = Rect()
+                editNode.getBoundsInScreen(editRect)
+                session.typedEditBottom = editRect.bottom
+
+                if (!editNode.isFocused) {
+                    editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                }
+                val args = Bundle().apply {
+                    putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        session.contactName
+                    )
+                }
+                val typed = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                if (typed) {
+                    session.stage = STAGE_WA_PICK_CHAT
+                    session.searchResultPolls = 0
+                    DynamicBarController.show(
+                        this,
+                        "Mengetik: ${session.contactName}",
+                        DynamicBarController.STATE_LISTENING
+                    )
+                    scheduleNextWaCallPoll(1100L)
+                } else {
+                    performClickOnNode(editNode)
+                    scheduleNextWaCallPoll(600L)
+                }
+            }
+
+            STAGE_WA_PICK_CHAT -> {
+                val contactNode = findWaContactRow(nodes, screenH, session.contactName, session.typedEditBottom)
+                if (contactNode != null) {
+                    val clicked = performClickOnNode(contactNode)
+                    Log.d(TAG, "Klik hasil kontak WA '${session.contactName}': ok=$clicked")
+                    if (clicked) {
+                        session.contactClickAttempts++
+                        session.stage = STAGE_WA_CLICK_CALL_ICON
+                        session.waitChatPolls = 0
+                        scheduleNextWaCallPoll(950L)
+                        return
+                    }
+                }
+
+                session.searchResultPolls++
+                if (session.searchResultPolls >= 5) {
+                    stopWhatsAppCallSession()
+                    DynamicBarController.show(
+                        this,
+                        "Kontak ${session.contactName} tidak ditemukan.",
+                        DynamicBarController.STATE_LISTENING
+                    )
+                    DynamicBarController.hideWithDelay(2200L)
+                    return
+                }
+                scheduleNextWaCallPoll(650L)
+            }
+
+            STAGE_WA_CLICK_CALL_ICON -> {
+                if (!isInsideWhatsAppChat(nodes, screenH)) {
+                    session.waitChatPolls++
+                    if (session.waitChatPolls >= 2 && session.contactClickAttempts < 2) {
+                        session.stage = STAGE_WA_PICK_CHAT
+                    }
+                    scheduleNextWaCallPoll(650L)
+                    return
+                }
+
+                val callIcon = findWaCallIcon(nodes, screenW, screenH, session.isVideo)
+                if (callIcon != null && performClickOnNode(callIcon)) {
+                    Log.d(TAG, "Klik ikon telepon WA (video=${session.isVideo}) berhasil")
+                    session.stage = STAGE_WA_CONFIRM_CALL
+                    session.confirmPolls = 0
+                    DynamicBarController.show(
+                        this,
+                        "Memanggil ${session.contactName}...",
+                        DynamicBarController.STATE_LISTENING
+                    )
+                    scheduleNextWaCallPoll(750L)
+                    return
+                }
+
+                scheduleNextWaCallPoll(600L)
+            }
+
+            STAGE_WA_CONFIRM_CALL -> {
+                val confirmBtn = findWaCallConfirmOrMenuButton(nodes, screenH, session.isVideo)
+                if (confirmBtn != null && session.confirmClicks < 2) {
+                    val clicked = performClickOnNode(confirmBtn)
+                    Log.d(TAG, "Klik tombol konfirmasi/menu panggilan WA: ok=$clicked")
+                    if (clicked) {
+                        session.confirmClicks++
+                        scheduleNextWaCallPoll(750L)
+                        return
+                    }
+                }
+
+                session.confirmPolls++
+                val maxPolls = if (session.startAtConfirmOnly) 5 else 6
+                if (session.confirmPolls >= maxPolls) {
+                    stopWhatsAppCallSession()
+                    DynamicBarController.hideWithDelay(1200L)
+                    return
+                }
+                scheduleNextWaCallPoll(650L)
+            }
+        }
+    }
+
+    private fun isWhatsAppCallScreenActive(nodes: List<AccessibilityNodeInfo>): Boolean {
+        var hasCancelDialogBtn = false
+        var hasActiveCallSignal = false
+        var hasHangupOrMute = false
+
+        for (node in nodes) {
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val combined = "$txt $desc $id"
+
+            if (txt == "batal" || txt == "cancel" || desc == "batal" || desc == "cancel") {
+                hasCancelDialogBtn = true
+            }
+            if (combined.contains("akhiri panggilan") || combined.contains("end call") ||
+                combined.contains("tutup telepon") || combined.contains("hang up") ||
+                combined.contains("bisukan") || combined.contains("unmute") ||
+                combined.contains("pengeras suara") || combined.contains("speaker")
+            ) {
+                hasHangupOrMute = true
+            }
+            if (txt == "memanggil" || txt.startsWith("memanggil...") ||
+                txt == "berdering" || txt.startsWith("berdering...") ||
+                txt == "calling" || txt.startsWith("calling...") ||
+                txt == "ringing" || txt.startsWith("ringing...")
+            ) {
+                hasActiveCallSignal = true
+            }
+        }
+
+        if (hasCancelDialogBtn) return false
+        return hasHangupOrMute || hasActiveCallSignal
+    }
+
+    private fun findWaSearchEditText(
+        nodes: List<AccessibilityNodeInfo>,
+        screenH: Int
+    ): AccessibilityNodeInfo? {
+        val rect = Rect()
+        for (node in nodes) {
+            val cls = node.className?.toString() ?: ""
+            val isEdit = node.isEditable || cls.contains("EditText", ignoreCase = true)
+            if (!isEdit) continue
+
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            if (rect.centerY() > screenH * 0.28f) continue
+
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
+            if (desc.contains("ketik pesan") || desc.contains("type a message") || id.contains("entry")) {
+                continue
+            }
+            return node
+        }
+        return null
+    }
+
+    private fun findWaSearchTrigger(
+        nodes: List<AccessibilityNodeInfo>,
+        screenW: Int,
+        screenH: Int
+    ): AccessibilityNodeInfo? {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val rect = Rect()
+
+        for (node in nodes) {
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            // Cari hanya di zona atas (menghindari tombol melayang Meta AI di kanan bawah)
+            if (rect.centerY() > screenH * 0.28f) continue
+
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val combined = "$desc $txt $id"
+
+            if (combined.contains("kamera") || combined.contains("camera") ||
+                combined.contains("opsi lainnya") || combined.contains("more options") ||
+                combined.contains("kembali") || combined.contains("back")
+            ) {
+                continue
+            }
+
+            var score = 0
+            if (id.contains("menuitem_search") || id.contains("my_search_bar") || id.contains("search_bar")) {
+                score = 130
+            } else if (rect.centerX() > screenW * 0.55f && (desc == "cari" || desc == "search")) {
+                score = 120
+            } else if (txt.contains("tanya meta ai atau cari") || txt.contains("ask meta ai or search") ||
+                txt == "cari..." || txt == "search..." || txt == "cari" || txt == "search"
+            ) {
+                score = 115
+            } else if (desc.contains("cari") || desc.contains("search")) {
+                score = 80
+            }
+
+            if (score > 0 && (node.isClickable || node.parent?.isClickable == true)) {
+                score += 10
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestNode = node
+            }
+        }
+        return bestNode
+    }
+
+    private fun findWaContactRow(
+        nodes: List<AccessibilityNodeInfo>,
+        screenH: Int,
+        contactQuery: String,
+        minTopY: Int
+    ): AccessibilityNodeInfo? {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        var bestTop = Int.MAX_VALUE
+        val rect = Rect()
+
+        val skipExact = setOf(
+            "semua", "belum dibaca", "favorit", "grup", "unread", "all", "groups",
+            "foto", "video", "tautan", "links", "gif", "audio", "dokumen", "documents",
+            "polling", "polls", "chat", "chats", "kontak", "contacts", "pesan", "messages",
+            "kontak di whatsapp", "contacts on whatsapp", "lainnya", "more", "meta ai",
+            "tanya meta ai", "ask meta ai", "batal", "cancel", "hapus", "clear"
+        )
+
+        val effectiveTop = maxOf(minTopY, (screenH * 0.12f).toInt())
+
+        for (node in nodes) {
+            if (node.isEditable) continue
+            val rawText = node.text?.toString()?.trim() ?: continue
+            if (rawText.length < 2 || rawText.length > 48) continue
+
+            val lower = rawText.lowercase(Locale("id", "ID"))
+            if (lower in skipExact) continue
+            if (lower.startsWith("anda:") || lower.startsWith("you:") || lower.contains("meta ai")) continue
+
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            if (rect.top < effectiveTop || rect.centerY() > screenH * 0.88f) continue
+
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            if (id.contains("single_msg") || id.contains("row_message") ||
+                id.contains("snippet") || id.contains("message_text") ||
+                id.contains("subtitle") || id.contains("date") ||
+                id.contains("filter") || id.contains("chip") ||
+                id.contains("meta_ai")
+            ) {
+                continue
+            }
+
+            var score = WhatsAppCallManager.scoreNameMatch(rawText, contactQuery)
+            if (score < 55) continue
+
+            if (id.contains("conversations_row_contact_name") ||
+                id.contains("contact_name") ||
+                id.contains("title") ||
+                id.contains("name")
+            ) {
+                score += 25
+            }
+
+            if (score > bestScore || (score == bestScore && rect.top < bestTop)) {
+                bestScore = score
+                bestTop = rect.top
+                bestNode = node
+            }
+        }
+        return bestNode
+    }
+
+    private fun isInsideWhatsAppChat(nodes: List<AccessibilityNodeInfo>, screenH: Int): Boolean {
+        val rect = Rect()
+        for (node in nodes) {
+            node.getBoundsInScreen(rect)
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            val cls = node.className?.toString() ?: ""
+
+            if (rect.centerY() < screenH * 0.22f && (node.isEditable || cls.contains("EditText", ignoreCase = true))) {
+                return false
+            }
+            if (id.contains("conversation_contact_name") || id.contains("entry") ||
+                id.contains("voice_note_btn") || id.contains("compose")
+            ) {
+                return true
+            }
+            if ((node.isEditable || cls.contains("EditText", ignoreCase = true)) &&
+                rect.centerY() > screenH * 0.50f
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun findWaCallIcon(
+        nodes: List<AccessibilityNodeInfo>,
+        screenW: Int,
+        screenH: Int,
+        isVideo: Boolean
+    ): AccessibilityNodeInfo? {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val rect = Rect()
+
+        for (node in nodes) {
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            if (rect.centerY() > screenH * 0.16f || rect.centerX() < screenW * 0.48f) continue
+
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val combined = "$desc $id"
+
+            if (combined.contains("kembali") || combined.contains("back") ||
+                combined.contains("opsi lainnya") || combined.contains("more options") ||
+                combined.contains("cari") || combined.contains("search")
+            ) {
+                continue
+            }
+
+            var score = 0
+            if (isVideo) {
+                if (id.contains("menuitem_video") || id.contains("video_call")) {
+                    score = 130
+                } else if (desc.contains("panggilan video") || desc.contains("video call")) {
+                    score = 120
+                }
+            } else {
+                if (combined.contains("video")) continue
+                if (id.contains("menuitem_call") || id.contains("audio_call") || id.contains("voice_call")) {
+                    score = 130
+                } else if (desc.contains("panggilan suara") || desc.contains("voice call") || desc.contains("audio call")) {
+                    score = 125
+                } else if (desc == "panggilan" || desc == "telepon" || desc == "telpon" || desc == "call") {
+                    score = 105
+                } else if (desc.contains("panggilan") || desc.contains("call")) {
+                    score = 85
+                }
+            }
+
+            if (score > 0 && (node.isClickable || node.parent?.isClickable == true)) {
+                score += 10
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestNode = node
+            }
+        }
+        return bestNode
+    }
+
+    private fun findWaCallConfirmOrMenuButton(
+        nodes: List<AccessibilityNodeInfo>,
+        screenH: Int,
+        isVideo: Boolean
+    ): AccessibilityNodeInfo? {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val rect = Rect()
+
+        val blocked = listOf(
+            "batal", "cancel", "tidak", "no", "tolak", "decline", "akhiri", "end", "tutup", "close"
+        )
+
+        var hasCancelDialog = false
+        for (n in nodes) {
+            val t = n.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            if (t == "batal" || t == "cancel") {
+                hasCancelDialog = true
+                break
+            }
+        }
+
+        for (node in nodes) {
+            if (node.isEditable) continue
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
+            if (txt.isEmpty() && desc.isEmpty()) continue
+            if (txt.length > 26) continue
+
+            val combined = "$txt $desc $id"
+            if (blocked.any { txt == it || desc == it }) continue
+
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+
+            var score = 0
+            if (hasCancelDialog) {
+                // Dialog konfirmasi "Mulai panggilan suara?" -> cari tombol positif
+                if (txt == "panggil" || txt == "call" || txt == "telepon" || txt == "mulai" || txt == "start" || txt == "hubungi") {
+                    score = 130
+                } else if (id.contains("button1") || id.contains("positive")) {
+                    score = 115
+                }
+            } else {
+                // Menu pilihan dari ikon telepon gabungan
+                if (rect.centerY() < screenH * 0.60f) {
+                    if (isVideo) {
+                        if (txt.contains("panggilan video") || txt.contains("video call") || desc.contains("panggilan video") || desc.contains("video call")) {
+                            score = 120
+                        }
+                    } else {
+                        if (!combined.contains("video") && (txt.contains("panggilan suara") || txt.contains("voice call") || desc.contains("panggilan suara") || desc.contains("voice call"))) {
+                            score = 120
+                        }
+                    }
+                }
+            }
+
+            if (score > 0 && (node.isClickable || node.parent?.isClickable == true)) {
+                score += 10
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestNode = node
+            }
+        }
+        return bestNode
     }
 
     // ==================== VIDEO GESTURES & MEDIA CONTROL ====================
@@ -265,7 +872,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
         val activePkg = root?.packageName?.toString() ?: ""
 
-        // Jika di halaman video YouTube biasa (bukan Shorts), klik tombol Suka agar tidak malah lompat +10 detik
         if (root != null && activePkg == "com.google.android.youtube") {
             val (_, screenH) = getRealScreenSize()
             val nodes = collectVisibleNodes(root, maxNodes = 220)
@@ -278,7 +884,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Di TikTok, IG Reels, dan YouTube Shorts: double-tap di tengah tidak pernah un-like
         val (w, h) = getRealScreenSize()
         val cx = (w * 0.48f).coerceIn(1f, (w - 1).toFloat())
         val cy = (h * 0.48f).coerceIn(1f, (h - 1).toFloat())
@@ -307,12 +912,10 @@ class JarvisAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
         val activePkg = root?.packageName?.toString() ?: ""
 
-        // Di Instagram Reels tap tengah biasanya mute/unmute, jadi kirim tombol media sistem dulu
         if (activePkg == "com.instagram.android" || activePkg == "com.instagram.lite") {
             return sendMediaPlayPauseKey()
         }
 
-        // Di YouTube reguler coba klik tombol jeda/putar eksplisit dulu
         if (root != null && activePkg == "com.google.android.youtube") {
             val nodes = collectVisibleNodes(root, maxNodes = 200)
             val toggleBtn = findPlayPauseButton(nodes)
@@ -321,7 +924,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        // TikTok / YT Shorts: tap tunggal di tengah langsung jeda atau lanjut
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
             return sendMediaPlayPauseKey()
         }
@@ -435,8 +1037,8 @@ class JarvisAccessibilityService : AccessibilityService() {
     private fun pollAutoScrollStep() {
         if (!autoScroll.enabled) return
 
-        // Jangan tabrakan dengan Auto Search
-        if (activeSearch != null) {
+        // Jangan tabrakan dengan Auto Search atau Auto Call WA
+        if (activeSearch != null || activeWaCall != null) {
             scheduleNextAutoScrollPoll(650L)
             return
         }
@@ -453,7 +1055,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Jeda otomatis jika user pindah ke aplikasi selain TikTok / YouTube / Instagram
         if (activePkg !in SUPPORTED_VIDEO_PACKAGES) {
             if (autoScroll.currentPkg.isNotEmpty()) {
                 autoScroll.currentPkg = ""
@@ -477,21 +1078,18 @@ class JarvisAccessibilityService : AccessibilityService() {
         val (screenW, screenH) = getRealScreenSize()
         val nodes = collectVisibleNodes(root, maxNodes = 260)
 
-        // Jeda otomatis jika user sedang mengetik di kotak komentar/pencarian
         if (isUserTypingInApp(nodes, screenW, screenH)) {
             autoScroll.videoStartedAtMs = now
             scheduleNextAutoScrollPoll(650L)
             return
         }
 
-        // Di YouTube, khusus jalankan Auto Scroll di halaman Shorts (hindari scroll komentar video reguler)
         if (activePkg == "com.google.android.youtube" && !isYouTubeShortsScreen(nodes, screenH)) {
             autoScroll.videoStartedAtMs = now
             scheduleNextAutoScrollPoll(700L)
             return
         }
 
-        // Deteksi apakah user sudah geser manual ke video lain (tanpa terpengaruh angka timer/like)
         val fp = extractVideoFingerprint(nodes, screenH)
         if (fp.isNotEmpty() && autoScroll.videoFingerprint.isNotEmpty() && fp != autoScroll.videoFingerprint) {
             if (now - autoScroll.videoStartedAtMs > 1200L) {
@@ -504,7 +1102,6 @@ class JarvisAccessibilityService : AccessibilityService() {
 
         val elapsed = now - autoScroll.videoStartedAtMs
 
-        // MODE 1: Timer manual sesuai angka yang diucapkan user ("auto scroll 15 detik")
         if (autoScroll.fallbackTimerSec > 0) {
             if (elapsed >= autoScroll.fallbackTimerSec * 1000L) {
                 triggerAutoScrollNext(now, "Timer ${autoScroll.fallbackTimerSec}d → Lanjut")
@@ -515,7 +1112,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             return
         }
 
-        // MODE 2: Pintar — tunggu video habis atau mulai mengulang (loop)
         val ratio = findBottomVideoProgressRatio(nodes, screenW, screenH)
         if (ratio != null) {
             autoScroll.ratioSawValidBar = true
@@ -545,7 +1141,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Sinyal B: Teks durasi "0:14 / 0:15" jika tersedia
         val timerInfo = findTimestampProgress(nodes)
         if (timerInfo != null) {
             val (curSec, totalSec) = timerInfo
@@ -570,7 +1165,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Jika video ini menyembunyikan progress bar & durasi dari Aksesibilitas, beri tahu sekali secara sopan
         if (elapsed >= 4500L && !autoScroll.ratioSawValidBar && autoScroll.totalDurationSec < 0 && !autoScroll.noBarNoticeShown) {
             autoScroll.noBarNoticeShown = true
             DynamicBarController.show(
@@ -730,6 +1324,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     // ==================== AUTO SEARCH AUTOMATION ====================
 
     private fun startAutoSearchSession(targetPackage: String, query: String, appHint: String) {
+        stopWhatsAppCallSession()
         stopAutoSearchSession()
         activeSearch = PendingSearch(
             targetPackage = targetPackage,
