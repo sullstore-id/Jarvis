@@ -546,6 +546,7 @@ class JarvisService : Service(), RecognitionListener {
         cancelCommandTimeout()
         commandTimeoutRunnable = Runnable {
             isListeningCommand = false
+            WhatsAppChatManager.clearPendingPrompt()
             DynamicBarController.hide()
             Log.d(TAG, "Waktu perintah habis, kembali ke mode standby wake-word")
         }
@@ -637,6 +638,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             performVoiceUnlock(isScreenLockedOrOff)
             return
@@ -649,26 +651,41 @@ class JarvisService : Service(), RecognitionListener {
                 if (!verifyCurrentVoice(isPartial = false)) return
                 lastWakeTriggerTime = now
                 cancelCommandTimeout()
+                WhatsAppChatManager.clearPendingPrompt()
                 isListeningCommand = false
                 performVoiceSearch(searchReq, isScreenLockedOrOff)
                 return
             }
         }
 
-        // 0**. Perintah Telepon / Video Call WhatsApp otomatis
+        // 0**. Perintah Kirim Chat WhatsApp otomatis (dicek sebelum Telepon/Control Panel agar isi pesan tidak salah dieksekusi)
+        if (isFinal && text.contains("jarvis")) {
+            val chatRes = WhatsAppChatManager.parseCommand(this, rawText)
+            if (chatRes != null) {
+                if (!verifyCurrentVoice(isPartial = false)) return
+                lastWakeTriggerTime = now
+                cancelCommandTimeout()
+                isListeningCommand = false
+                handleWhatsAppChatResult(chatRes, isScreenLockedOrOff)
+                return
+            }
+        }
+
+        // 0***. Perintah Telepon / Video Call WhatsApp otomatis
         if (isFinal && text.contains("jarvis")) {
             val callReq = WhatsAppCallManager.parseCommand(text)
             if (callReq != null) {
                 if (!verifyCurrentVoice(isPartial = false)) return
                 lastWakeTriggerTime = now
                 cancelCommandTimeout()
+                WhatsAppChatManager.clearPendingPrompt()
                 isListeningCommand = false
                 performWhatsAppCall(callReq, isScreenLockedOrOff)
                 return
             }
         }
 
-        // 0***. Perintah Kontrol Video & Auto Scroll (TikTok, YouTube Shorts, Instagram Reels)
+        // 0****. Perintah Kontrol Video & Auto Scroll (TikTok, YouTube Shorts, Instagram Reels)
         if (isFinal && text.contains("jarvis")) {
             val mediaCmd = MediaControlManager.parseCommand(text)
             if (mediaCmd != null) {
@@ -676,17 +693,19 @@ class JarvisService : Service(), RecognitionListener {
                 if (!verifyCurrentVoice(isPartial = false)) return
                 lastMediaTriggerTime = now
                 cancelCommandTimeout()
+                WhatsAppChatManager.clearPendingPrompt()
                 isListeningCommand = false
                 performMediaCommand(mediaCmd, isScreenLockedOrOff)
                 return
             }
         }
 
-        // 0****. Perintah Control Panel (Wi-Fi, Data, Hotspot, Pesawat, Bluetooth, Kecerahan, Volume, Screenshot)
+        // 0*****. Perintah Control Panel (Wi-Fi, Data, Hotspot, Pesawat, Bluetooth, Kecerahan, Volume, Screenshot)
         if (isFinal && text.contains("jarvis") && isControlPanelCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             performControlPanelCommand(text, isScreenOff)
             return
@@ -697,6 +716,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             tellBatteryStatus()
             return
@@ -707,6 +727,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             tellCurrentDate()
             return
@@ -719,6 +740,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             toggleFlashlight(true)
             return
@@ -728,6 +750,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             toggleFlashlight(false)
             return
@@ -743,6 +766,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             exitCurrentApplication()
             return
@@ -755,6 +779,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             lockDeviceScreen()
             return
@@ -765,6 +790,7 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
             isListeningCommand = false
             tellCurrentTime()
             return
@@ -775,6 +801,7 @@ class JarvisService : Service(), RecognitionListener {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             if (!verifyCurrentVoice(isPartial = !isFinal)) return
             lastWakeTriggerTime = now
+            WhatsAppChatManager.clearPendingPrompt()
 
             wakeUpDeviceScreen(unlock = false)
             val extraCommand = extractCommandAfterWakeWord(text, listOf("jarvis bangun", "bangun jarvis"))
@@ -793,6 +820,7 @@ class JarvisService : Service(), RecognitionListener {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             if (!verifyCurrentVoice(isPartial = !isFinal)) return
             lastWakeTriggerTime = now
+            WhatsAppChatManager.clearPendingPrompt()
 
             if (isScreenLockedOrOff) {
                 wakeUpDeviceScreen(unlock = false)
@@ -820,7 +848,39 @@ class JarvisService : Service(), RecognitionListener {
             if (!verifyCurrentVoice(isPartial = false)) return
             cancelCommandTimeout()
             isListeningCommand = false
-            executeVoiceCommand(text)
+            executeVoiceCommand(rawText.trim())
+        }
+    }
+
+    private fun handleWhatsAppChatResult(
+        result: WhatsAppChatManager.ParseResult,
+        isScreenLockedOrOff: Boolean
+    ) {
+        when (result) {
+            is WhatsAppChatManager.ParseResult.NoContactsPermission -> {
+                speak("Izin kontak belum aktif, Tuan. Tekan tombol 1 di aplikasi Jarvis.", enterCommandModeAfter = false)
+            }
+            is WhatsAppChatManager.ParseResult.ContactNotFound -> {
+                speak("Maaf tuan, kontak ${result.query} tidak ditemukan.", enterCommandModeAfter = false)
+            }
+            is WhatsAppChatManager.ParseResult.NeedMessage -> {
+                if (isScreenLockedOrOff) {
+                    wakeUpDeviceScreen(unlock = false)
+                    speak("Buka kunci layar dulu ya tuan sebelum mengirim pesan ke ${result.contact.displayName}.", enterCommandModeAfter = false)
+                    return
+                }
+                WhatsAppChatManager.setPendingPrompt(result.contact)
+                speak("Mau kirim pesan apa ke ${result.contact.displayName}, Tuan?", enterCommandModeAfter = true)
+            }
+            is WhatsAppChatManager.ParseResult.Ready -> {
+                if (isScreenLockedOrOff) {
+                    wakeUpDeviceScreen(unlock = false)
+                    speak("Buka kunci layar dulu ya tuan sebelum mengirim pesan ke ${result.contact.displayName}.", enterCommandModeAfter = false)
+                    return
+                }
+                val reply = WhatsAppChatManager.sendChat(this, result.contact, result.message)
+                speak(reply, enterCommandModeAfter = false)
+            }
         }
     }
 
@@ -1250,12 +1310,29 @@ class JarvisService : Service(), RecognitionListener {
         speak(timeReply, enterCommandModeAfter = false)
     }
 
-    private fun executeVoiceCommand(command: String) {
-        Log.d(TAG, "Eksekusi perintah: $command")
+    private fun executeVoiceCommand(rawCommand: String) {
+        val command = rawCommand.lowercase(Locale("id", "ID")).trim()
+        Log.d(TAG, "Eksekusi perintah: $rawCommand")
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenOff = !powerManager.isInteractive
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || isScreenOff
+
+        // Lanjutan mode 2 langkah: "Mau kirim pesan apa ke [Nama]?"
+        val pendingChat = WhatsAppChatManager.consumePendingMessage(rawCommand)
+        if (pendingChat != null) {
+            val (contact, msg) = pendingChat
+            if (msg.isEmpty()) {
+                speak("Baik tuan, pengiriman pesan dibatalkan.", enterCommandModeAfter = false)
+            } else if (isScreenLockedOrOff) {
+                wakeUpDeviceScreen(unlock = false)
+                speak("Buka kunci layar dulu ya tuan sebelum mengirim pesan ke ${contact.displayName}.", enterCommandModeAfter = false)
+            } else {
+                val reply = WhatsAppChatManager.sendChat(this, contact, msg)
+                speak(reply, enterCommandModeAfter = false)
+            }
+            return
+        }
 
         if (isUnlockCommand(command)) {
             performVoiceUnlock(isScreenLockedOrOff)
@@ -1265,6 +1342,12 @@ class JarvisService : Service(), RecognitionListener {
         val searchReq = AutoSearchManager.parseCommand(this, command)
         if (searchReq != null) {
             performVoiceSearch(searchReq, isScreenLockedOrOff)
+            return
+        }
+
+        val chatRes = WhatsAppChatManager.parseCommand(this, rawCommand)
+        if (chatRes != null) {
+            handleWhatsAppChatResult(chatRes, isScreenLockedOrOff)
             return
         }
 
@@ -1458,6 +1541,7 @@ class JarvisService : Service(), RecognitionListener {
         JarvisAccessibilityService.stopAutoScroll()
         JarvisAccessibilityService.cancelWhatsAppCall()
         ControlPanelManager.cancelPending()
+        WhatsAppChatManager.cancelAll()
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
