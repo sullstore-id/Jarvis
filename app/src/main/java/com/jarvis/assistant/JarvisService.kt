@@ -635,7 +635,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0*. Perintah Auto Search langsung (dicek sebelum media supaya "cari tutorial scroll di yt" aman)
+        // 0*. Perintah Auto Search langsung
         if (isFinal && text.contains("jarvis")) {
             val searchReq = AutoSearchManager.parseCommand(this, text)
             if (searchReq != null) {
@@ -648,7 +648,20 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
 
-        // 0**. Perintah Kontrol Video & Auto Scroll (TikTok, YouTube Shorts, Instagram Reels)
+        // 0**. Perintah Telepon / Video Call WhatsApp otomatis
+        if (isFinal && text.contains("jarvis")) {
+            val callReq = WhatsAppCallManager.parseCommand(text)
+            if (callReq != null) {
+                if (!verifyCurrentVoice(isPartial = false)) return
+                lastWakeTriggerTime = now
+                cancelCommandTimeout()
+                isListeningCommand = false
+                performWhatsAppCall(callReq, isScreenLockedOrOff)
+                return
+            }
+        }
+
+        // 0***. Perintah Kontrol Video & Auto Scroll (TikTok, YouTube Shorts, Instagram Reels)
         if (isFinal && text.contains("jarvis")) {
             val mediaCmd = MediaControlManager.parseCommand(text)
             if (mediaCmd != null) {
@@ -794,6 +807,21 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun performWhatsAppCall(
+        req: WhatsAppCallManager.CallRequest,
+        isScreenLockedOrOff: Boolean
+    ) {
+        if (isScreenLockedOrOff) {
+            wakeUpDeviceScreen(unlock = false)
+            speak("Buka kunci layar dulu ya tuan sebelum menelepon ${req.contactName}", enterCommandModeAfter = false)
+            return
+        }
+        val prepared = WhatsAppCallManager.prepareCall(this, req)
+        speak(prepared.replyMessage, enterCommandModeAfter = false) {
+            prepared.launchAction?.invoke()
+        }
+    }
+
     private fun performMediaCommand(
         cmd: MediaControlManager.MediaCommand,
         isScreenLockedOrOff: Boolean
@@ -828,7 +856,6 @@ class JarvisService : Service(), RecognitionListener {
                 JarvisAccessibilityService.stopAutoScroll()
                 speak("Auto scroll dimatikan", enterCommandModeAfter = false)
             }
-            // Aksi langsung: cukup kilasan HUD Dynamic Bar supaya tidak mengganggu suara video
             MediaControlManager.ActionType.SCROLL_NEXT -> {
                 JarvisAccessibilityService.scrollNext()
                 showHudFlash("Video berikutnya")
@@ -1095,6 +1122,12 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
+        val callReq = WhatsAppCallManager.parseCommand(command)
+        if (callReq != null) {
+            performWhatsAppCall(callReq, isScreenLockedOrOff)
+            return
+        }
+
         val mediaCmd = MediaControlManager.parseCommand(command)
         if (mediaCmd != null) {
             performMediaCommand(mediaCmd, isScreenLockedOrOff)
@@ -1272,6 +1305,7 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onDestroy() {
         JarvisAccessibilityService.stopAutoScroll()
+        JarvisAccessibilityService.cancelWhatsAppCall()
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
