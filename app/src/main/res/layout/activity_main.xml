@@ -52,17 +52,29 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="1. Panggil: 'Jarvis bangun' / 'Halo Jarvis'\n2. Baterai: 'Jarvis sisa baterai' / 'Cek baterai'\n3. Tanggal: 'Jarvis hari ini tanggal berapa' / 'Hari apa'\n4. Waktu: 'Jarvis sekarang jam berapa'\n5. Senter: 'Jarvis hidupkan senter' / 'Matikan senter'\n6. Kunci HP: 'Jarvis matikan HP' / 'Kunci HP'\n7. Aplikasi: 'Buka TikTok' / 'Jarvis keluar aplikasi'"
+                android:text="1. Panggil: 'Jarvis bangun' / 'Halo Jarvis'\n2. Buka Kunci: 'Jarvis buka kunci' / 'Buka HP'\n3. Baterai: 'Jarvis sisa baterai' / 'Cek baterai'\n4. Tanggal: 'Jarvis hari ini tanggal berapa' / 'Hari apa'\n5. Waktu: 'Jarvis sekarang jam berapa'\n6. Senter: 'Jarvis hidupkan senter' / 'Matikan senter'\n7. Kunci HP: 'Jarvis matikan HP' / 'Kunci HP'\n8. Aplikasi: 'Buka TikTok' / 'Jarvis keluar aplikasi'"
                 android:textColor="#ECEFF1"
                 android:textSize="13sp"
                 android:lineSpacingExtra="4dp" />
         </LinearLayout>
 
         <Button
+            android:id="@+id/btnUnlockSetup"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="16dp"
+            android:backgroundTint="#131A2A"
+            android:text="Atur Auto Unlock (Buka Kunci)"
+            android:textAllCaps="false"
+            android:textColor="#00E5FF"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <Button
             android:id="@+id/btnVoiceLock"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="10dp"
             android:backgroundTint="#131A2A"
             android:text="Atur Voice Lock (Kunci Suara Pemilik)"
             android:textAllCaps="false"
@@ -88,7 +100,7 @@
             android:layout_height="50dp"
             android:layout_marginTop="10dp"
             android:backgroundTint="#1E2738"
-            android:text="2. Aktifkan Aksesibilitas (Kunci HP &amp; Keluar App)"
+            android:text="2. Aktifkan Aksesibilitas (Kunci, Keluar &amp; Unlock)"
             android:textAllCaps="false"
             android:textColor="#00E5FF"
             android:textSize="13sp"
