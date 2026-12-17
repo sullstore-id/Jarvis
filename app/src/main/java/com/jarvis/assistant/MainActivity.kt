@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,6 +22,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
+    private lateinit var swDynamicBar: Switch
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val permissionLauncher = registerForActivityResult(
@@ -41,6 +43,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
+        swDynamicBar = findViewById(R.id.swDynamicBar)
+        val btnTestDynamicBar = findViewById<Button>(R.id.btnTestDynamicBar)
         val btnUnlockSetup = findViewById<Button>(R.id.btnUnlockSetup)
         val btnVoiceLock = findViewById<Button>(R.id.btnVoiceLock)
         val btnGrantPermissions = findViewById<Button>(R.id.btnGrantPermissions)
@@ -49,6 +53,35 @@ class MainActivity : AppCompatActivity() {
         val btnStopJarvis = findViewById<Button>(R.id.btnStopJarvis)
 
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
+
+        swDynamicBar.isChecked = DynamicBarController.isEnabled(this)
+        swDynamicBar.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked && JarvisAccessibilityService.instance == null && !Settings.canDrawOverlays(this)) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan izin Overlay (tombol 1) atau Aksesibilitas (tombol 2) dulu!",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            DynamicBarController.setEnabled(this, isChecked)
+            if (isChecked) {
+                DynamicBarController.preview(this)
+            }
+            updateStatusText()
+        }
+
+        btnTestDynamicBar.setOnClickListener {
+            if (JarvisAccessibilityService.instance == null && !Settings.canDrawOverlays(this)) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan izin Overlay (tombol 1) atau Aksesibilitas (tombol 2) dulu!",
+                    Toast.LENGTH_LONG
+                ).show()
+                openOverlaySettings()
+                return@setOnClickListener
+            }
+            DynamicBarController.preview(this)
+        }
 
         btnUnlockSetup.setOnClickListener {
             startActivity(Intent(this, UnlockSetupActivity::class.java))
@@ -90,6 +123,7 @@ class MainActivity : AppCompatActivity() {
         btnStopJarvis.setOnClickListener {
             VoicePrintManager.setRestartPending(this, false)
             prefs.edit().putBoolean("jarvis_enabled", false).apply()
+            DynamicBarController.hideImmediate()
             try {
                 stopService(Intent(this, JarvisService::class.java))
             } catch (_: Exception) {
@@ -209,6 +243,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Nonaktif"
         }
+        val dbStatusText = if (DynamicBarController.isEnabled(this)) "AKTIF" else "Nonaktif"
         val auLast = UnlockConfigManager.getLastResult(this)
         val lastCheck = VoicePrintManager.getLastCheck(this)
         val lastCrash = VoicePrintManager.getLastCrash(this)
@@ -220,7 +255,7 @@ class MainActivity : AppCompatActivity() {
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
             append("Voice Lock: $vlStatusText\n")
-            append("Auto Unlock: $auStatusText")
+            append("Dynamic Bar: $dbStatusText | Auto Unlock: $auStatusText")
             if (auLast.isNotEmpty()) {
                 append("\nHasil unlock: $auLast")
             }
