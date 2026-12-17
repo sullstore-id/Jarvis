@@ -41,11 +41,11 @@ class VoiceLockSetupActivity : AppCompatActivity() {
     private lateinit var btnToggleLock: Button
     private lateinit var btnTestVoice: Button
     private lateinit var btnClearData: Button
+    private lateinit var btnBack: Button
     private lateinit var rgSensitivity: RadioGroup
 
     @Volatile
     private var isRecording = false
-    private var wasServiceEnabled = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -57,12 +57,17 @@ class VoiceLockSetupActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VoicePrintManager.installCrashLogger(this)
 
-        // Jeda sementara JarvisService agar mic 100% bebas saat proses rekam sampel suara
+        // Jeda JarvisService agar mic 100% bebas saat rekam.
+        // Restart akan dilakukan secara aman oleh MainActivity.onResume() saat kembali.
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-        wasServiceEnabled = prefs.getBoolean("jarvis_enabled", false)
-        if (wasServiceEnabled) {
-            stopService(Intent(this, JarvisService::class.java))
+        if (prefs.getBoolean("jarvis_enabled", false)) {
+            VoicePrintManager.setRestartPending(this, true)
+            try {
+                stopService(Intent(this, JarvisService::class.java))
+            } catch (_: Exception) {
+            }
         }
 
         buildUi()
@@ -76,14 +81,6 @@ class VoiceLockSetupActivity : AppCompatActivity() {
     override fun onDestroy() {
         isRecording = false
         mainHandler.removeCallbacksAndMessages(null)
-        // Hidupkan kembali JarvisService bila sebelumnya sedang aktif
-        val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
-        if (wasServiceEnabled && prefs.getBoolean("jarvis_enabled", false)) {
-            try {
-                ContextCompat.startForegroundService(this, Intent(this, JarvisService::class.java))
-            } catch (_: Exception) {
-            }
-        }
         super.onDestroy()
     }
 
@@ -196,6 +193,7 @@ class VoiceLockSetupActivity : AppCompatActivity() {
                     "Batas kecocokan disetel ke $threshold%",
                     Toast.LENGTH_SHORT
                 ).show()
+                refreshUiStatus()
             }
             addView(rgSensitivity)
         }
@@ -221,6 +219,11 @@ class VoiceLockSetupActivity : AppCompatActivity() {
             }
         }
         container.addView(btnClearData)
+
+        btnBack = makeButton("Selesai & Kembali", "#1E2738", "#ECEFF1").apply {
+            setOnClickListener { finish() }
+        }
+        container.addView(btnBack)
 
         scroll.addView(container)
         setContentView(scroll)
@@ -282,6 +285,7 @@ class VoiceLockSetupActivity : AppCompatActivity() {
         btnToggleLock.isEnabled = enabled
         btnTestVoice.isEnabled = enabled
         btnClearData.isEnabled = enabled
+        btnBack.isEnabled = enabled
     }
 
     private fun startRecordingForSample(index: Int) {
@@ -323,7 +327,7 @@ class VoiceLockSetupActivity : AppCompatActivity() {
                 VoicePrintManager.saveOwnerProfile(this, merged, 3)
                 VoicePrintManager.setEnabled(this, true)
                 Toast.makeText(this, "Profil suara disimpan & Voice Lock AKTIF!", Toast.LENGTH_LONG).show()
-                tvRecordFeedback.text = "Voice Lock aktif! Coba klik 'Tes Suara Sekarang' untuk uji."
+                tvRecordFeedback.text = "Voice Lock aktif! Coba klik 'Tes Suara Sekarang' pakai suaramu & suara adikmu."
                 refreshUiStatus()
                 return
             }
@@ -366,11 +370,21 @@ class VoiceLockSetupActivity : AppCompatActivity() {
                     tvRecordFeedback.text = "Suara tidak terdengar jelas saat tes. Coba ulangi."
                     return@post
                 }
-                val result = VoicePrintManager.compareProfiles(owner, testProfile)
                 val threshold = VoicePrintManager.getThreshold(this)
-                val statusText = if (result.score >= threshold) "COCOK (Pemilik)" else "DITOLAK (Suara Berbeda)"
+                val result = VoicePrintManager.compareProfiles(owner, testProfile, threshold)
+                val matched = VoicePrintManager.isMatch(result, threshold)
+                val statusText = when {
+                    matched -> "COCOK (Pemilik)"
+                    result.pitchBlocked -> "DITOLAK (Nada Berbeda Jauh)"
+                    else -> "DITOLAK (Suara Berbeda)"
+                }
+                val f0Info = if (result.testF0 > 0 && result.ownerF0 > 0) {
+                    "${result.testF0.toInt()} Hz vs ${result.ownerF0.toInt()} Hz"
+                } else {
+                    "non-tonal"
+                }
                 tvRecordFeedback.text = "Hasil Tes: ${result.score}% (batas $threshold%) -> $statusText\n" +
-                    "Tekstur: ${result.cepstralScore}% | Pola: ${result.cosineScore}% | Nada: ${result.pitchScore}%"
+                    "Nada: $f0Info | Tekstur: ${result.cepstralScore}% | Pola: ${result.cosineScore}%"
             }
         }
     }
@@ -379,6 +393,8 @@ class VoiceLockSetupActivity : AppCompatActivity() {
         val owner = VoicePrintManager.loadOwnerProfile(this)
         val enabled = VoicePrintManager.isEnabled(this)
         val readyCount = sampleProfiles.count { it != null }
+        val pipeStatus = VoicePrintManager.getPipeStatus(this)
+        val lastCheck = VoicePrintManager.getLastCheck(this)
 
         btnSamples.forEachIndexed { idx, btn ->
             btn.text = if (sampleProfiles[idx] != null) {
@@ -388,6 +404,14 @@ class VoiceLockSetupActivity : AppCompatActivity() {
             }
         }
 
+        val pipeLabel = when (pipeStatus) {
+            "active" -> "Pipe Aktif"
+            "fallback_google" -> "Google Menolak Pipe"
+            "unsupported_sdk" -> "Butuh Android 13+"
+            "mic_error" -> "Error Mic"
+            else -> "Standby"
+        }
+
         val header = buildString {
             append(if (enabled) "Status: VOICE LOCK AKTIF" else "Status: NONAKTIF")
             if (owner != null) {
@@ -395,6 +419,10 @@ class VoiceLockSetupActivity : AppCompatActivity() {
                 append("\nProfil Pemilik Tersimpan (Nada: $f0Text)")
             } else {
                 append("\nProfil Pemilik: Belum Tersimpan ($readyCount/3 sampel)")
+            }
+            append("\nJalur Mic Background: $pipeLabel")
+            if (lastCheck.isNotEmpty()) {
+                append("\nCek terakhir: $lastCheck")
             }
         }
         tvHeaderStatus.text = header
