@@ -57,7 +57,6 @@ class JarvisService : Service(), RecognitionListener {
     private var speakingWatchdogRunnable: Runnable? = null
     private var startListenRunnable: Runnable? = null
 
-    // Komponen AudioRecord + Ring Buffer + Pipe untuk Voice Lock (Android 13+)
     private val ringBufferSize = VoicePrintManager.SAMPLE_RATE * 3
     private val ringBuffer = ShortArray(ringBufferSize)
     private var ringWritePos = 0
@@ -401,8 +400,6 @@ class JarvisService : Service(), RecognitionListener {
     private fun verifyCurrentVoice(isPartial: Boolean): Boolean {
         if (!VoicePrintManager.isEnabled(this)) return true
 
-        // Jangan pernah meloloskan siapa pun secara diam-diam saat Voice Lock aktif
-        // tapi jalur audio pipe ditolak Google / belum berjalan.
         if (!useAudioPipe) {
             VoicePrintManager.saveLastCheck(this, "Ditolak: Google tolak jalur Pipe")
             return false
@@ -607,6 +604,16 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
 
+        // 0. Perintah Auto Unlock langsung: "Jarvis buka kunci" / "Jarvis buka HP"
+        if (isFinal && text.contains("jarvis") && isUnlockCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            performVoiceUnlock(isScreenLockedOrOff)
+            return
+        }
+
         // 0A. Perintah cek baterai langsung
         if (isFinal && text.contains("jarvis") && isBatteryCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
@@ -730,6 +737,45 @@ class JarvisService : Service(), RecognitionListener {
             cancelCommandTimeout()
             isListeningCommand = false
             executeVoiceCommand(text)
+        }
+    }
+
+    private fun isUnlockCommand(text: String): Boolean {
+        return text.contains("buka kunci") ||
+            text.contains("buka hp") ||
+            text.contains("buka layar") ||
+            text.contains("unlock hp") ||
+            text.contains("buka akses") ||
+            text.contains("masuk sistem")
+    }
+
+    private fun performVoiceUnlock(isScreenLockedOrOff: Boolean) {
+        val cfg = UnlockConfigManager.loadConfig(this)
+        if (!cfg.enabled) {
+            speak("Auto unlock belum diaktifkan di pengaturan, Tuan", enterCommandModeAfter = false)
+            return
+        }
+        if (!UnlockConfigManager.hasValidSequence(cfg)) {
+            speak("Titik auto unlock belum diatur, Tuan", enterCommandModeAfter = false)
+            return
+        }
+        if (JarvisAccessibilityService.instance == null) {
+            speak("Aksesibilitas Jarvis belum aktif, Tuan", enterCommandModeAfter = false)
+            return
+        }
+
+        if (isScreenLockedOrOff) {
+            wakeUpDeviceScreen(unlock = false)
+        }
+        speak("Membuka kunci tuan", enterCommandModeAfter = false)
+
+        JarvisAccessibilityService.runAutoUnlock(includeWakeDelay = isScreenLockedOrOff) { ok, msg ->
+            Log.d(TAG, "Hasil Auto Unlock: ok=$ok, msg=$msg")
+            if (!ok) {
+                mainHandler.post {
+                    speak("Maaf tuan, layar kunci menolak sentuhan otomatis", enterCommandModeAfter = false)
+                }
+            }
         }
     }
 
@@ -895,7 +941,12 @@ class JarvisService : Service(), RecognitionListener {
 
     private fun executeVoiceCommand(command: String) {
         Log.d(TAG, "Eksekusi perintah: $command")
+        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
+
         when {
+            isUnlockCommand(command) -> performVoiceUnlock(isScreenLockedOrOff)
             isBatteryCommand(command) -> tellBatteryStatus()
             isDateCommand(command) -> tellCurrentDate()
             command.contains("hidupkan senter") ||
