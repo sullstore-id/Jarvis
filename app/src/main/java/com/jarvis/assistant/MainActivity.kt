@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
         swDynamicBar = findViewById(R.id.swDynamicBar)
         val btnTestDynamicBar = findViewById<Button>(R.id.btnTestDynamicBar)
         val btnUnlockSetup = findViewById<Button>(R.id.btnUnlockSetup)
+        val btnWaCallSetup = findViewById<Button>(R.id.btnWaCallSetup)
         val btnVoiceLock = findViewById<Button>(R.id.btnVoiceLock)
         val btnGrantPermissions = findViewById<Button>(R.id.btnGrantPermissions)
         val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
@@ -85,6 +86,10 @@ class MainActivity : AppCompatActivity() {
 
         btnUnlockSetup.setOnClickListener {
             startActivity(Intent(this, UnlockSetupActivity::class.java))
+        }
+
+        btnWaCallSetup.setOnClickListener {
+            startActivity(Intent(this, WaCallSetupActivity::class.java))
         }
 
         btnVoiceLock.setOnClickListener {
@@ -179,8 +184,17 @@ class MainActivity : AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasContactsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun requestAllRequiredPermissions() {
-        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -217,6 +231,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatusText() {
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
         val micOk = hasMicPermission()
+        val contactsOk = hasContactsPermission()
         val overlayOk = Settings.canDrawOverlays(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
@@ -243,6 +258,16 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Nonaktif"
         }
+
+        val waCfg = WaCallConfigManager.loadConfig(this)
+        val waCallStatusText = when {
+            !waCfg.enabled -> "Nonaktif"
+            waCfg.hasVoicePoint() && waCfg.hasVideoPoint() -> "AKTIF (TEL & VC)"
+            waCfg.hasVoicePoint() -> "AKTIF (TEL saja)"
+            waCfg.hasVideoPoint() -> "AKTIF (VC saja)"
+            else -> "AKTIF (Titik belum diatur)"
+        }
+
         val dbStatusText = if (DynamicBarController.isEnabled(this)) "AKTIF" else "Nonaktif"
         val auLast = UnlockConfigManager.getLastResult(this)
         val lastCheck = VoicePrintManager.getLastCheck(this)
@@ -251,11 +276,13 @@ class MainActivity : AppCompatActivity() {
         val status = buildString {
             append(if (enabled) "Status Service: AKTIF DI BACKGROUND\n" else "Status Service: NONAKTIF\n")
             append("Mic: ${if (micOk) "OK" else "Belum"} | ")
+            append("Kontak: ${if (contactsOk) "OK" else "Belum"} | ")
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
             append("Voice Lock: $vlStatusText\n")
-            append("Dynamic Bar: $dbStatusText | Auto Unlock: $auStatusText")
+            append("Dynamic Bar: $dbStatusText | Auto Unlock: $auStatusText\n")
+            append("Auto Click WA: $waCallStatusText")
             if (auLast.isNotEmpty()) {
                 append("\nHasil unlock: $auLast")
             }
