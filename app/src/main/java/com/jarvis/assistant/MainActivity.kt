@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
@@ -19,6 +21,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -34,6 +37,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VoicePrintManager.installCrashLogger(this)
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
@@ -70,17 +74,21 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
+            VoicePrintManager.clearLastCrash(this)
+            VoicePrintManager.setRestartPending(this, false)
             prefs.edit().putBoolean("jarvis_enabled", true).apply()
 
-            val serviceIntent = Intent(this, JarvisService::class.java)
-            ContextCompat.startForegroundService(this, serviceIntent)
+            startJarvisServiceSafe(showToast = true)
             updateStatusText()
-            Toast.makeText(this, "Jarvis aktif di background!", Toast.LENGTH_LONG).show()
         }
 
         btnStopJarvis.setOnClickListener {
+            VoicePrintManager.setRestartPending(this, false)
             prefs.edit().putBoolean("jarvis_enabled", false).apply()
-            stopService(Intent(this, JarvisService::class.java))
+            try {
+                stopService(Intent(this, JarvisService::class.java))
+            } catch (_: Exception) {
+            }
             updateStatusText()
             Toast.makeText(this, "Jarvis dimatikan.", Toast.LENGTH_SHORT).show()
         }
@@ -90,7 +98,41 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
+        if (VoicePrintManager.isRestartPending(this) &&
+            prefs.getBoolean("jarvis_enabled", false) &&
+            hasMicPermission() &&
+            Settings.canDrawOverlays(this)
+        ) {
+            VoicePrintManager.setRestartPending(this, false)
+            // Beri jeda 400ms agar mikrofon dari VoiceLockSetupActivity benar-benar dilepas
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed && prefs.getBoolean("jarvis_enabled", false)) {
+                    startJarvisServiceSafe(showToast = false)
+                    updateStatusText()
+                }
+            }, 400L)
+        }
         updateStatusText()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private fun startJarvisServiceSafe(showToast: Boolean) {
+        try {
+            val serviceIntent = Intent(this, JarvisService::class.java)
+            ContextCompat.startForegroundService(this, serviceIntent)
+            if (showToast) {
+                Toast.makeText(this, "Jarvis aktif di background!", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            val msg = "Start gagal: ${e.javaClass.simpleName}: ${e.message}"
+            VoicePrintManager.saveLastCrash(this, msg)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun hasMicPermission(): Boolean {
@@ -150,11 +192,15 @@ class MainActivity : AppCompatActivity() {
         val vlStatusText = when {
             !vlHasProfile -> "Belum Rekam"
             !vlEnabled -> "Nonaktif"
-            vlPipe == "fallback_google" -> "Fallback (Google Mic)"
+            vlPipe == "active" -> "AKTIF ($vlThreshold%) - Pipe"
+            vlPipe == "fallback_google" -> "TERBLOKIR (Google tolak Pipe)"
             vlPipe == "unsupported_sdk" -> "Butuh Android 13+"
             vlPipe == "mic_error" -> "Error Mic"
-            else -> "AKTIF ($vlThreshold%)"
+            else -> "AKTIF ($vlThreshold%) - Siap"
         }
+
+        val lastCheck = VoicePrintManager.getLastCheck(this)
+        val lastCrash = VoicePrintManager.getLastCrash(this)
 
         val status = buildString {
             append(if (enabled) "Status Service: AKTIF DI BACKGROUND\n" else "Status Service: NONAKTIF\n")
@@ -163,6 +209,12 @@ class MainActivity : AppCompatActivity() {
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
             append("Voice Lock: $vlStatusText")
+            if (lastCheck.isNotEmpty()) {
+                append("\nCek suara: $lastCheck")
+            }
+            if (lastCrash.isNotEmpty()) {
+                append("\nError terakhir: $lastCrash")
+            }
         }
         tvStatus.text = status
     }
