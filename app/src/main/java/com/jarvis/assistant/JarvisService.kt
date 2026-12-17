@@ -8,6 +8,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -51,6 +52,7 @@ class JarvisService : Service(), RecognitionListener {
     private var isSpeaking = false
     private var isListeningCommand = false
     private var isServiceInitialized = false
+    private var isScreenOffReceiverRegistered = false
     private var lastWakeTriggerTime = 0L
     private var lastMediaTriggerTime = 0L
     private var lastListenStartTime = 0L
@@ -58,6 +60,19 @@ class JarvisService : Service(), RecognitionListener {
     private var commandTimeoutRunnable: Runnable? = null
     private var speakingWatchdogRunnable: Runnable? = null
     private var startListenRunnable: Runnable? = null
+    private var pendingLockRunnable: Runnable? = null
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                cancelPendingLock()
+                cancelCommandTimeout()
+                isListeningCommand = false
+                WhatsAppChatManager.clearPendingPrompt()
+                DynamicBarController.hideImmediate()
+            }
+        }
+    }
 
     private val ringBufferSize = VoicePrintManager.SAMPLE_RATE * 3
     private val ringBuffer = ShortArray(ringBufferSize)
@@ -96,6 +111,7 @@ class JarvisService : Service(), RecognitionListener {
         VoicePrintManager.installCrashLogger(this)
         if (!startForegroundJarvis()) return
 
+        registerScreenOffReceiver()
         initTextToSpeech()
         isServiceInitialized = true
         mainHandler.post {
@@ -108,6 +124,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!startForegroundJarvis()) return START_NOT_STICKY
 
+        registerScreenOffReceiver()
         if (tts == null) {
             initTextToSpeech()
         }
@@ -125,6 +142,31 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
         return START_STICKY
+    }
+
+    private fun registerScreenOffReceiver() {
+        if (isScreenOffReceiverRegistered) return
+        try {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenOffReceiver, filter)
+            }
+            isScreenOffReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal mendaftarkan screenOffReceiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterScreenOffReceiver() {
+        if (!isScreenOffReceiverRegistered) return
+        try {
+            unregisterReceiver(screenOffReceiver)
+        } catch (_: Exception) {
+        } finally {
+            isScreenOffReceiverRegistered = false
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -557,6 +599,11 @@ class JarvisService : Service(), RecognitionListener {
         commandTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
     }
 
+    private fun cancelPendingLock() {
+        pendingLockRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLockRunnable = null
+    }
+
     private fun initSpeechRecognizer() {
         try {
             speechRecognizer?.destroy()
@@ -658,7 +705,7 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
 
-        // 0**. Perintah Kirim Chat WhatsApp otomatis (dicek sebelum Telepon/Control Panel agar isi pesan tidak salah dieksekusi)
+        // 0**. Perintah Kirim Chat WhatsApp otomatis
         if (isFinal && text.contains("jarvis")) {
             val chatRes = WhatsAppChatManager.parseCommand(this, rawText)
             if (chatRes != null) {
@@ -700,7 +747,7 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
 
-        // 0*****. Perintah Control Panel (Wi-Fi, Data, Hotspot, Pesawat, Bluetooth, Kecerahan, Volume, Screenshot)
+        // 0*****. Perintah Control Panel
         if (isFinal && text.contains("jarvis") && isControlPanelCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
@@ -1023,6 +1070,7 @@ class JarvisService : Service(), RecognitionListener {
         }
         val prepared = WhatsAppCallManager.prepareCall(this, req)
         speak(prepared.replyMessage, enterCommandModeAfter = false) {
+            DynamicBarController.hideWithDelay(1800L)
             prepared.launchAction?.invoke()
         }
     }
@@ -1288,11 +1336,18 @@ class JarvisService : Service(), RecognitionListener {
     }
 
     private fun lockDeviceScreen() {
+        cancelPendingLock()
         speak("Siap tuan, HP telah dikunci", enterCommandModeAfter = false) {
-            val locked = JarvisAccessibilityService.lockScreenNow()
-            if (!locked) {
-                Log.w(TAG, "Gagal mengunci layar: pastikan Aksesibilitas Jarvis aktif")
+            DynamicBarController.hideImmediate()
+            cancelPendingLock()
+            pendingLockRunnable = Runnable {
+                pendingLockRunnable = null
+                val locked = JarvisAccessibilityService.lockScreenNow()
+                if (!locked) {
+                    Log.w(TAG, "Gagal mengunci layar: pastikan Aksesibilitas Jarvis aktif")
+                }
             }
+            mainHandler.postDelayed(pendingLockRunnable!!, 150L)
         }
     }
 
@@ -1542,9 +1597,11 @@ class JarvisService : Service(), RecognitionListener {
         JarvisAccessibilityService.cancelWhatsAppCall()
         ControlPanelManager.cancelPending()
         WhatsAppChatManager.cancelAll()
+        cancelPendingLock()
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
+        unregisterScreenOffReceiver()
         DynamicBarController.hideImmediate()
         stopAudioEngine()
         try {
