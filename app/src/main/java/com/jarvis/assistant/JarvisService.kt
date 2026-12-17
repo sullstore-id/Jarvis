@@ -38,6 +38,7 @@ import androidx.core.content.ContextCompat
 import java.io.OutputStream
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.sqrt
 
 class JarvisService : Service(), RecognitionListener {
 
@@ -263,6 +264,16 @@ class JarvisService : Service(), RecognitionListener {
                     val readCount = recorder.read(shortBuf, 0, shortBuf.size)
                     if (readCount > 0) {
                         if (!isSpeaking) {
+                            // Hitung level suara real-time untuk equalizer Dynamic Bar
+                            var sumSq = 0.0
+                            for (i in 0 until readCount) {
+                                val norm = shortBuf[i] / 32768.0
+                                sumSq += norm * norm
+                            }
+                            val rms = sqrt(sumSq / readCount.toDouble())
+                            val barLevel = ((rms - 0.012) / 0.16).toFloat().coerceIn(0f, 1f)
+                            DynamicBarController.updateAudioLevel(barLevel)
+
                             writeRingBuffer(shortBuf, readCount)
                             shortsToLittleEndianBytes(shortBuf, readCount, byteBuf)
                             synchronized(pipeLock) {
@@ -477,7 +488,13 @@ class JarvisService : Service(), RecognitionListener {
         clearRingBuffer()
         val action = pendingAfterSpeakAction
         pendingAfterSpeakAction = null
-        action?.invoke()
+        if (action != null) {
+            action.invoke()
+        } else if (isListeningCommand) {
+            DynamicBarController.show(this, "Mendengarkan...", DynamicBarController.STATE_LISTENING)
+        } else {
+            DynamicBarController.hideWithDelay(1800L)
+        }
         startListeningSafe(300L)
     }
 
@@ -490,6 +507,8 @@ class JarvisService : Service(), RecognitionListener {
         isListeningCommand = enterCommandModeAfter
         pendingAfterSpeakAction = onFinished
         closePipeWriteOnly()
+
+        DynamicBarController.show(this, message, DynamicBarController.STATE_SPEAKING)
 
         if (enterCommandModeAfter) {
             scheduleCommandTimeout()
@@ -520,6 +539,7 @@ class JarvisService : Service(), RecognitionListener {
         cancelCommandTimeout()
         commandTimeoutRunnable = Runnable {
             isListeningCommand = false
+            DynamicBarController.hide()
             Log.d(TAG, "Waktu perintah habis, kembali ke mode standby wake-word")
         }
         mainHandler.postDelayed(commandTimeoutRunnable!!, COMMAND_WINDOW_MS)
@@ -701,11 +721,11 @@ class JarvisService : Service(), RecognitionListener {
             wakeUpDeviceScreen(unlock = false)
             val extraCommand = extractCommandAfterWakeWord(text, listOf("jarvis bangun", "bangun jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
-                speak("Siap tuan", enterCommandModeAfter = false) {
+                speak("Siap tuan.", enterCommandModeAfter = false) {
                     executeVoiceCommand(extraCommand)
                 }
             } else {
-                speak("Siap tuan", enterCommandModeAfter = true)
+                speak("Siap tuan.", enterCommandModeAfter = true)
             }
             return
         }
@@ -721,18 +741,24 @@ class JarvisService : Service(), RecognitionListener {
             }
             val extraCommand = extractCommandAfterWakeWord(text, listOf("halo jarvis", "hallo jarvis", "hai jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
-                speak("Iya tuan", enterCommandModeAfter = false) {
+                speak("Iya tuan.", enterCommandModeAfter = false) {
                     executeVoiceCommand(extraCommand)
                 }
             } else {
-                speak("Iya tuan", enterCommandModeAfter = true)
+                speak("Iya tuan.", enterCommandModeAfter = true)
             }
             return
         }
 
-        // 3. Eksekusi perintah setelah Jarvis menjawab "Siap tuan" / "Iya tuan"
-        if (isListeningCommand && isFinal) {
+        // 3. Tampilkan ucapan live & eksekusi perintah setelah Jarvis menjawab
+        if (isListeningCommand) {
             if (now - lastWakeTriggerTime < 900L) return
+            if (!isFinal) {
+                if (rawText.trim().length >= 2) {
+                    DynamicBarController.updateSubtitle(rawText.trim())
+                }
+                return
+            }
             if (!verifyCurrentVoice(isPartial = false)) return
             cancelCommandTimeout()
             isListeningCommand = false
@@ -1057,7 +1083,14 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onReadyForSpeech(params: Bundle?) {}
     override fun onBeginningOfSpeech() {}
-    override fun onRmsChanged(rmsdB: Float) {}
+
+    override fun onRmsChanged(rmsdB: Float) {
+        if (!isSpeaking) {
+            val norm = ((rmsdB - 1.0f) / 8.0f).coerceIn(0f, 1f)
+            DynamicBarController.updateAudioLevel(norm)
+        }
+    }
+
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {}
 
@@ -1112,6 +1145,7 @@ class JarvisService : Service(), RecognitionListener {
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
+        DynamicBarController.hideImmediate()
         stopAudioEngine()
         try {
             speechRecognizer?.destroy()
