@@ -52,24 +52,35 @@ class JarvisService : Service(), RecognitionListener {
     private var isSpeaking = false
     private var isListeningCommand = false
     private var isServiceInitialized = false
-    private var isScreenOffReceiverRegistered = false
+    private var isScreenStateReceiverRegistered = false
     private var lastWakeTriggerTime = 0L
     private var lastMediaTriggerTime = 0L
     private var lastListenStartTime = 0L
+    private var guardAuthenticatedUntilMs = 0L
     private var pendingAfterSpeakAction: (() -> Unit)? = null
     private var commandTimeoutRunnable: Runnable? = null
     private var speakingWatchdogRunnable: Runnable? = null
     private var startListenRunnable: Runnable? = null
     private var pendingLockRunnable: Runnable? = null
 
-    private val screenOffReceiver = object : BroadcastReceiver() {
+    private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                cancelPendingLock()
-                cancelCommandTimeout()
-                isListeningCommand = false
-                WhatsAppChatManager.clearPendingPrompt()
-                DynamicBarController.hideImmediate()
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    cancelPendingLock()
+                    cancelCommandTimeout()
+                    isListeningCommand = false
+                    guardAuthenticatedUntilMs = 0L
+                    WhatsAppChatManager.clearPendingPrompt()
+                    DynamicBarController.hideImmediate()
+                    GuardShieldController.onScreenOff()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    GuardShieldController.onScreenOn(this@JarvisService)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    GuardShieldController.onUserPresent()
+                }
             }
         }
     }
@@ -95,6 +106,7 @@ class JarvisService : Service(), RecognitionListener {
         private const val CHANNEL_ID = "jarvis_foreground_channel"
         private const val NOTIFICATION_ID = 101
         private const val COMMAND_WINDOW_MS = 8500L
+        private const val GUARD_AUTH_WINDOW_MS = 12000L
         private const val WAKE_COOLDOWN_MS = 3500L
         private const val MEDIA_COOLDOWN_MS = 900L
         private const val MAX_PIPE_ERRORS = 8
@@ -111,20 +123,21 @@ class JarvisService : Service(), RecognitionListener {
         VoicePrintManager.installCrashLogger(this)
         if (!startForegroundJarvis()) return
 
-        registerScreenOffReceiver()
+        registerScreenStateReceiver()
         initTextToSpeech()
         isServiceInitialized = true
         mainHandler.post {
             configureVoiceLockAudioMode()
             initSpeechRecognizer()
             startListeningSafe(450L)
+            GuardShieldController.syncMonitoring(this)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!startForegroundJarvis()) return START_NOT_STICKY
 
-        registerScreenOffReceiver()
+        registerScreenStateReceiver()
         if (tts == null) {
             initTextToSpeech()
         }
@@ -141,31 +154,36 @@ class JarvisService : Service(), RecognitionListener {
                 startListeningSafe(350L)
             }
         }
+        GuardShieldController.syncMonitoring(this)
         return START_STICKY
     }
 
-    private fun registerScreenOffReceiver() {
-        if (isScreenOffReceiverRegistered) return
+    private fun registerScreenStateReceiver() {
+        if (isScreenStateReceiverRegistered) return
         try {
-            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(screenOffReceiver, filter)
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
-            isScreenOffReceiverRegistered = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+            isScreenStateReceiverRegistered = true
         } catch (e: Exception) {
-            Log.w(TAG, "Gagal mendaftarkan screenOffReceiver: ${e.message}")
+            Log.w(TAG, "Gagal mendaftarkan screenStateReceiver: ${e.message}")
         }
     }
 
-    private fun unregisterScreenOffReceiver() {
-        if (!isScreenOffReceiverRegistered) return
+    private fun unregisterScreenStateReceiver() {
+        if (!isScreenStateReceiverRegistered) return
         try {
-            unregisterReceiver(screenOffReceiver)
+            unregisterReceiver(screenStateReceiver)
         } catch (_: Exception) {
         } finally {
-            isScreenOffReceiverRegistered = false
+            isScreenStateReceiverRegistered = false
         }
     }
 
@@ -210,9 +228,13 @@ class JarvisService : Service(), RecognitionListener {
                 this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE
             )
 
-            val lockLabel = if (VoicePrintManager.isEnabled(this)) " [Voice Lock Aktif]" else ""
+            val modeTag = when {
+                GuardModeManager.isEnabled(this) -> " [Mode Waspada]"
+                VoicePrintManager.isEnabled(this) -> " [Voice Lock Aktif]"
+                else -> ""
+            }
             val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("Jarvis Aktif$lockLabel")
+                .setContentTitle("Jarvis Aktif$modeTag")
                 .setContentText("Siap mendengarkan: 'Jarvis bangun' / 'Halo Jarvis'")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(pendingIntent)
@@ -458,7 +480,11 @@ class JarvisService : Service(), RecognitionListener {
     }
 
     private fun verifyCurrentVoice(isPartial: Boolean): Boolean {
-        if (!VoicePrintManager.isEnabled(this)) return true
+        return verifyVoiceWithThreshold(isPartial, thresholdOverride = null)
+    }
+
+    private fun verifyVoiceWithThreshold(isPartial: Boolean, thresholdOverride: Int?): Boolean {
+        if (!VoicePrintManager.isEnabled(this) && thresholdOverride == null) return true
 
         if (!useAudioPipe) {
             VoicePrintManager.saveLastCheck(this, "Ditolak: Google tolak jalur Pipe")
@@ -478,7 +504,7 @@ class JarvisService : Service(), RecognitionListener {
             return false
         }
 
-        val threshold = VoicePrintManager.getThreshold(this)
+        val threshold = thresholdOverride ?: VoicePrintManager.getThreshold(this)
         val result = VoicePrintManager.compareProfiles(ownerProfile, testProfile, threshold)
         val matched = VoicePrintManager.isMatch(result, threshold)
 
@@ -492,6 +518,14 @@ class JarvisService : Service(), RecognitionListener {
         VoicePrintManager.saveLastCheck(this, info)
         Log.d(TAG, "Voice Lock (partial=$isPartial, batas=$threshold%): $info")
         return matched
+    }
+
+    private fun shouldEnforceVoiceInGuard(): Boolean {
+        val mode = GuardModeManager.getAuthMode(this)
+        if (mode == GuardModeManager.AuthMode.CODE_ONLY) return false
+        if (mode == GuardModeManager.AuthMode.VOICE_ONLY) return true
+        return VoicePrintManager.isEnabled(this) &&
+            VoicePrintManager.loadOwnerProfile(this) != null
     }
 
     private fun initTextToSpeech() {
@@ -560,7 +594,9 @@ class JarvisService : Service(), RecognitionListener {
         DynamicBarController.show(this, message, DynamicBarController.STATE_SPEAKING)
 
         if (enterCommandModeAfter) {
-            scheduleCommandTimeout()
+            scheduleCommandTimeout(
+                if (GuardModeManager.isEnabled(this)) GUARD_AUTH_WINDOW_MS else COMMAND_WINDOW_MS
+            )
         } else {
             cancelCommandTimeout()
         }
@@ -584,15 +620,16 @@ class JarvisService : Service(), RecognitionListener {
         speakingWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
     }
 
-    private fun scheduleCommandTimeout() {
+    private fun scheduleCommandTimeout(timeoutMs: Long = COMMAND_WINDOW_MS) {
         cancelCommandTimeout()
         commandTimeoutRunnable = Runnable {
             isListeningCommand = false
+            guardAuthenticatedUntilMs = 0L
             WhatsAppChatManager.clearPendingPrompt()
             DynamicBarController.hide()
-            Log.d(TAG, "Waktu perintah habis, kembali ke mode standby wake-word")
+            Log.d(TAG, "Waktu perintah habis, kembali ke mode standby")
         }
-        mainHandler.postDelayed(commandTimeoutRunnable!!, COMMAND_WINDOW_MS)
+        mainHandler.postDelayed(commandTimeoutRunnable!!, timeoutMs)
     }
 
     private fun cancelCommandTimeout() {
@@ -679,6 +716,30 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenOff = !powerManager.isInteractive
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || isScreenOff
+
+        // ========== GERBANG MODE WASPADA (GHOST MODE) ==========
+        if (GuardModeManager.isEnabled(this)) {
+            handleGuardModeSpokenText(rawText, text, isFinal, now, isScreenOff, isScreenLockedOrOff)
+            return
+        }
+
+        // 0-GUARD. Aktifkan Mode Waspada / Buka Pengaturan Mode Waspada langsung
+        if (isFinal && text.contains("jarvis") && GuardModeManager.isOpenGuardSetupCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            openGuardSetupScreen()
+            return
+        }
+        if (isFinal && text.contains("jarvis") && GuardModeManager.isActivateGuardCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            activateGuardMode()
+            return
+        }
 
         // 0. Perintah Auto Unlock langsung
         if (isFinal && text.contains("jarvis") && isUnlockCommand(text)) {
@@ -896,6 +957,130 @@ class JarvisService : Service(), RecognitionListener {
             cancelCommandTimeout()
             isListeningCommand = false
             executeVoiceCommand(rawText.trim())
+        }
+    }
+
+    // ==================== LOGIKA MODE WASPADA ====================
+
+    private fun handleGuardModeSpokenText(
+        rawText: String,
+        lowerText: String,
+        isFinal: Boolean,
+        now: Long,
+        isScreenOff: Boolean,
+        isScreenLockedOrOff: Boolean
+    ) {
+        val guardThreshold = GuardModeManager.getVoiceThreshold(this)
+        val authMode = GuardModeManager.getAuthMode(this)
+        val secretCode = GuardModeManager.getSecretCode(this)
+
+        // Jalur lanjutan: pemilik baru saja lolos verifikasi dan Jarvis menunggu perintah berikutnya
+        if (isListeningCommand && now <= guardAuthenticatedUntilMs) {
+            if (now - lastWakeTriggerTime < 750L) return
+            if (!isFinal) {
+                if (rawText.trim().length >= 2) {
+                    DynamicBarController.updateSubtitle(rawText.trim())
+                }
+                return
+            }
+            if (shouldEnforceVoiceInGuard() &&
+                !verifyVoiceWithThreshold(isPartial = false, thresholdOverride = guardThreshold)
+            ) {
+                cancelCommandTimeout()
+                isListeningCommand = false
+                guardAuthenticatedUntilMs = 0L
+                DynamicBarController.hideImmediate()
+                return
+            }
+            cancelCommandTimeout()
+            isListeningCommand = false
+            guardAuthenticatedUntilMs = 0L
+            val stripped = GuardModeManager.stripSecretCode(rawText, secretCode)
+            executeVoiceCommand(stripped.ifEmpty { rawText.trim() })
+            return
+        }
+
+        // Saat belum terverifikasi, abaikan hasil sementara (hindari bocor suara/HUD)
+        if (!isFinal) return
+
+        val passed = when (authMode) {
+            GuardModeManager.AuthMode.CODE_ONLY -> {
+                GuardModeManager.containsSecretCode(rawText, secretCode)
+            }
+            GuardModeManager.AuthMode.HYBRID -> {
+                val hasCode = GuardModeManager.containsSecretCode(rawText, secretCode)
+                if (!hasCode) return // Bungkam total tanpa menyentuh HUD / TTS
+                if (shouldEnforceVoiceInGuard()) {
+                    verifyVoiceWithThreshold(isPartial = false, thresholdOverride = guardThreshold)
+                } else {
+                    true
+                }
+            }
+            GuardModeManager.AuthMode.VOICE_ONLY -> {
+                if (!lowerText.contains("jarvis")) return
+                verifyVoiceWithThreshold(isPartial = false, thresholdOverride = guardThreshold)
+            }
+        }
+
+        // Gagal verifikasi -> pura-pura mati total!
+        if (!passed) {
+            Log.d(TAG, "Mode Waspada menolak input (bungkam).")
+            return
+        }
+
+        // Lolos verifikasi pemilik!
+        lastWakeTriggerTime = now
+        val withoutCode = GuardModeManager.stripSecretCode(rawText, secretCode)
+        val remainderLower = withoutCode.lowercase(Locale("id", "ID"))
+            .replace("jarvis bangun", " ")
+            .replace("bangun jarvis", " ")
+            .replace("halo jarvis", " ")
+            .replace("hallo jarvis", " ")
+            .replace("hai jarvis", " ")
+            .replace("jarvis", " ")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim(',', '.', ':', ';', '-', ' ')
+
+        if (remainderLower.isEmpty() || remainderLower == "halo" || remainderLower == "hai" || remainderLower == "bangun") {
+            if (isScreenOff || isScreenLockedOrOff) {
+                wakeUpDeviceScreen(unlock = false)
+            }
+            guardAuthenticatedUntilMs = now + GUARD_AUTH_WINDOW_MS
+            val reply = if (isScreenOff) "Siap tuan." else "Iya tuan."
+            speak(reply, enterCommandModeAfter = true)
+            return
+        }
+
+        cancelCommandTimeout()
+        isListeningCommand = false
+        guardAuthenticatedUntilMs = 0L
+        executeVoiceCommand(withoutCode.trim())
+    }
+
+    private fun activateGuardMode() {
+        GuardModeManager.setEnabled(this, true)
+        GuardShieldController.syncMonitoring(this)
+        speak("Baik tuan, mode waspada aktif. Perisai sandi siap.", enterCommandModeAfter = false)
+    }
+
+    private fun deactivateGuardMode() {
+        GuardModeManager.setEnabled(this, false)
+        guardAuthenticatedUntilMs = 0L
+        GuardShieldController.syncMonitoring(this)
+        GuardShieldController.hideShieldImmediate()
+        speak("Baik tuan, mode waspada dimatikan.", enterCommandModeAfter = false)
+    }
+
+    private fun openGuardSetupScreen() {
+        try {
+            val intent = Intent(this, GuardShieldSetupActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            startActivity(intent)
+            speak("Baik tuan, membuka pengaturan mode waspada.", enterCommandModeAfter = false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal membuka pengaturan mode waspada: ${e.message}")
+            speak("Maaf tuan, gagal membuka pengaturan mode waspada.", enterCommandModeAfter = false)
         }
     }
 
@@ -1183,6 +1368,11 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
+        // Dalam Mode Waspada, langsung tampilkan kotak blur menutupi area tombol sandi!
+        if (GuardModeManager.isEnabled(this) && GuardModeManager.isShieldEnabled(this)) {
+            GuardShieldController.showShield(this, autoHideAfterMs = 18000L)
+        }
+
         if (isScreenLockedOrOff) {
             wakeUpDeviceScreen(unlock = false)
         }
@@ -1372,6 +1562,20 @@ class JarvisService : Service(), RecognitionListener {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isScreenOff = !powerManager.isInteractive
         val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || isScreenOff
+
+        // Perintah Mode Waspada
+        if (GuardModeManager.isOpenGuardSetupCommand(command)) {
+            openGuardSetupScreen()
+            return
+        }
+        if (GuardModeManager.isDeactivateGuardCommand(command)) {
+            deactivateGuardMode()
+            return
+        }
+        if (GuardModeManager.isActivateGuardCommand(command)) {
+            activateGuardMode()
+            return
+        }
 
         // Lanjutan mode 2 langkah: "Mau kirim pesan apa ke [Nama]?"
         val pendingChat = WhatsAppChatManager.consumePendingMessage(rawCommand)
@@ -1597,11 +1801,12 @@ class JarvisService : Service(), RecognitionListener {
         JarvisAccessibilityService.cancelWhatsAppCall()
         ControlPanelManager.cancelPending()
         WhatsAppChatManager.cancelAll()
+        GuardShieldController.onServiceDestroyed()
         cancelPendingLock()
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
-        unregisterScreenOffReceiver()
+        unregisterScreenStateReceiver()
         DynamicBarController.hideImmediate()
         stopAudioEngine()
         try {
