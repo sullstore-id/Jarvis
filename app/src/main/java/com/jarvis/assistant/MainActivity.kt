@@ -41,6 +41,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
+        val btnUnlockSetup = findViewById<Button>(R.id.btnUnlockSetup)
         val btnVoiceLock = findViewById<Button>(R.id.btnVoiceLock)
         val btnGrantPermissions = findViewById<Button>(R.id.btnGrantPermissions)
         val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
@@ -48,6 +49,10 @@ class MainActivity : AppCompatActivity() {
         val btnStopJarvis = findViewById<Button>(R.id.btnStopJarvis)
 
         val prefs = getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE)
+
+        btnUnlockSetup.setOnClickListener {
+            startActivity(Intent(this, UnlockSetupActivity::class.java))
+        }
 
         btnVoiceLock.setOnClickListener {
             startActivity(Intent(this, VoiceLockSetupActivity::class.java))
@@ -105,7 +110,6 @@ class MainActivity : AppCompatActivity() {
             Settings.canDrawOverlays(this)
         ) {
             VoicePrintManager.setRestartPending(this, false)
-            // Beri jeda 400ms agar mikrofon dari VoiceLockSetupActivity benar-benar dilepas
             mainHandler.postDelayed({
                 if (!isFinishing && !isDestroyed && prefs.getBoolean("jarvis_enabled", false)) {
                     startJarvisServiceSafe(showToast = false)
@@ -199,6 +203,13 @@ class MainActivity : AppCompatActivity() {
             else -> "AKTIF ($vlThreshold%) - Siap"
         }
 
+        val auCfg = UnlockConfigManager.loadConfig(this)
+        val auStatusText = if (auCfg.enabled) {
+            "AKTIF (${auCfg.taps.size} ketuk, ${UnlockConfigManager.speedLabel(auCfg)})"
+        } else {
+            "Nonaktif"
+        }
+        val auLast = UnlockConfigManager.getLastResult(this)
         val lastCheck = VoicePrintManager.getLastCheck(this)
         val lastCrash = VoicePrintManager.getLastCrash(this)
 
@@ -208,7 +219,11 @@ class MainActivity : AppCompatActivity() {
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
-            append("Voice Lock: $vlStatusText")
+            append("Voice Lock: $vlStatusText\n")
+            append("Auto Unlock: $auStatusText")
+            if (auLast.isNotEmpty()) {
+                append("\nHasil unlock: $auLast")
+            }
             if (lastCheck.isNotEmpty()) {
                 append("\nCek suara: $lastCheck")
             }
