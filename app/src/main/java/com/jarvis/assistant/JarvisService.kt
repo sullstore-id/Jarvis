@@ -35,7 +35,6 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import java.io.IOException
 import java.io.OutputStream
 import java.util.Calendar
 import java.util.Locale
@@ -50,13 +49,16 @@ class JarvisService : Service(), RecognitionListener {
     @Volatile
     private var isSpeaking = false
     private var isListeningCommand = false
+    private var isServiceInitialized = false
     private var lastWakeTriggerTime = 0L
+    private var lastListenStartTime = 0L
     private var pendingAfterSpeakAction: (() -> Unit)? = null
     private var commandTimeoutRunnable: Runnable? = null
     private var speakingWatchdogRunnable: Runnable? = null
+    private var startListenRunnable: Runnable? = null
 
     // Komponen AudioRecord + Ring Buffer + Pipe untuk Voice Lock (Android 13+)
-    private val ringBufferSize = VoicePrintManager.SAMPLE_RATE * 3 // 3 detik audio
+    private val ringBufferSize = VoicePrintManager.SAMPLE_RATE * 3
     private val ringBuffer = ShortArray(ringBufferSize)
     private var ringWritePos = 0
     private var ringFilled = false
@@ -78,31 +80,41 @@ class JarvisService : Service(), RecognitionListener {
         private const val NOTIFICATION_ID = 101
         private const val COMMAND_WINDOW_MS = 8500L
         private const val WAKE_COOLDOWN_MS = 3500L
-        private const val MAX_PIPE_ERRORS = 4
+        private const val MAX_PIPE_ERRORS = 8
     }
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundJarvis()
+        VoicePrintManager.installCrashLogger(this)
+        if (!startForegroundJarvis()) return
+
         initTextToSpeech()
+        isServiceInitialized = true
         mainHandler.post {
             configureVoiceLockAudioMode()
             initSpeechRecognizer()
-            startListeningSafe(300L)
+            startListeningSafe(450L)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundJarvis()
+        if (!startForegroundJarvis()) return START_NOT_STICKY
+
         if (tts == null) {
             initTextToSpeech()
         }
-        mainHandler.post {
-            configureVoiceLockAudioMode()
-            if (speechRecognizer == null) {
+        if (!isServiceInitialized) {
+            isServiceInitialized = true
+            mainHandler.post {
+                configureVoiceLockAudioMode()
                 initSpeechRecognizer()
+                startListeningSafe(450L)
             }
-            startListeningSafe(300L)
+        } else if (speechRecognizer == null) {
+            mainHandler.post {
+                initSpeechRecognizer()
+                startListeningSafe(350L)
+            }
         }
         return START_STICKY
     }
@@ -128,42 +140,51 @@ class JarvisService : Service(), RecognitionListener {
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun startForegroundJarvis() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Jarvis Background Assistant",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Menjaga Jarvis tetap aktif mendengarkan panggilan suara"
-                setShowBadge(false)
+    private fun startForegroundJarvis(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Jarvis Background Assistant",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Menjaga Jarvis tetap aktif mendengarkan panggilan suara"
+                    setShowBadge(false)
+                }
+                val manager = getSystemService(NotificationManager::class.java)
+                manager.createNotificationChannel(channel)
             }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
-        }
 
-        val openAppIntent = Intent(this, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val lockLabel = if (VoicePrintManager.isEnabled(this)) " [Voice Lock Aktif]" else ""
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Jarvis Aktif$lockLabel")
-            .setContentText("Siap mendengarkan: 'Jarvis bangun' / 'Halo Jarvis'")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            val openAppIntent = Intent(this, MainActivity::class.java)
+            val pendingIntent = PendingIntent.getActivity(
+                this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+
+            val lockLabel = if (VoicePrintManager.isEnabled(this)) " [Voice Lock Aktif]" else ""
+            val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("Jarvis Aktif$lockLabel")
+                .setContentText("Siap mendengarkan: 'Jarvis bangun' / 'Halo Jarvis'")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pendingIntent)
+                .setOngoing(true)
+                .build()
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Exception) {
+            val msg = "FGS Mic gagal: ${e.javaClass.simpleName}: ${e.message}"
+            Log.e(TAG, msg)
+            VoicePrintManager.saveLastCrash(this, msg)
+            stopSelf()
+            false
         }
     }
 
@@ -250,7 +271,7 @@ class JarvisService : Service(), RecognitionListener {
                                 if (out != null) {
                                     try {
                                         out.write(byteBuf, 0, readCount * 2)
-                                    } catch (_: IOException) {
+                                    } catch (_: Exception) {
                                         try {
                                             out.close()
                                         } catch (_: Exception) {
@@ -379,26 +400,41 @@ class JarvisService : Service(), RecognitionListener {
 
     private fun verifyCurrentVoice(isPartial: Boolean): Boolean {
         if (!VoicePrintManager.isEnabled(this)) return true
-        if (!useAudioPipe) {
-            // Mode fallback jika Google App menolak EXTRA_AUDIO_SOURCE
-            return true
-        }
 
-        val ownerProfile = VoicePrintManager.loadOwnerProfile(this) ?: return true
-        val pcm = audioRingSnapshot(2.5f)
-        val testProfile = VoicePrintManager.extractProfile(pcm) ?: run {
-            Log.d(TAG, "Voice Lock: suara belum cukup jelas (partial=$isPartial)")
+        // Jangan pernah meloloskan siapa pun secara diam-diam saat Voice Lock aktif
+        // tapi jalur audio pipe ditolak Google / belum berjalan.
+        if (!useAudioPipe) {
+            VoicePrintManager.saveLastCheck(this, "Ditolak: Google tolak jalur Pipe")
             return false
         }
 
-        val result = VoicePrintManager.compareProfiles(ownerProfile, testProfile)
+        val ownerProfile = VoicePrintManager.loadOwnerProfile(this) ?: run {
+            VoicePrintManager.saveLastCheck(this, "Ditolak: profil belum ada")
+            return false
+        }
+
+        val pcm = audioRingSnapshot(if (isPartial) 1.6f else 2.2f)
+        val testProfile = VoicePrintManager.extractProfile(pcm) ?: run {
+            if (!isPartial) {
+                VoicePrintManager.saveLastCheck(this, "Ditolak: suara terlalu pelan/pendek")
+            }
+            return false
+        }
+
         val threshold = VoicePrintManager.getThreshold(this)
-        Log.d(
-            TAG,
-            "Voice Lock skor=${result.score}% (batas=$threshold%, partial=$isPartial, " +
-                "F0=${testProfile.medianF0.toInt()}Hz vs ${ownerProfile.medianF0.toInt()}Hz)"
-        )
-        return result.score >= threshold
+        val result = VoicePrintManager.compareProfiles(ownerProfile, testProfile, threshold)
+        val matched = VoicePrintManager.isMatch(result, threshold)
+
+        val f0Text = if (result.testF0 > 0) "${result.testF0.toInt()}Hz" else "non-tonal"
+        val verdict = when {
+            matched -> "COCOK"
+            result.pitchBlocked -> "DITOLAK (Beda Nada)"
+            else -> "DITOLAK"
+        }
+        val info = "${result.score}% ($f0Text vs ${result.ownerF0.toInt()}Hz) -> $verdict"
+        VoicePrintManager.saveLastCheck(this, info)
+        Log.d(TAG, "Voice Lock (partial=$isPartial, batas=$threshold%): $info")
+        return matched
     }
 
     private fun initTextToSpeech() {
@@ -445,7 +481,7 @@ class JarvisService : Service(), RecognitionListener {
         val action = pendingAfterSpeakAction
         pendingAfterSpeakAction = null
         action?.invoke()
-        startListeningSafe(250L)
+        startListeningSafe(300L)
     }
 
     private fun speak(
@@ -524,9 +560,16 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun cancelPendingStartListen() {
+        startListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        startListenRunnable = null
+    }
+
     private fun startListeningSafe(delayMs: Long) {
-        mainHandler.postDelayed({
-            if (isSpeaking) return@postDelayed
+        cancelPendingStartListen()
+        startListenRunnable = Runnable {
+            startListenRunnable = null
+            if (isSpeaking) return@Runnable
             try {
                 if (speechRecognizer == null) {
                     initSpeechRecognizer()
@@ -542,21 +585,16 @@ class JarvisService : Service(), RecognitionListener {
                     }
                 }
                 recognizerIntent = intent
+                lastListenStartTime = SystemClock.elapsedRealtime()
                 speechRecognizer?.startListening(intent)
             } catch (e: Exception) {
                 Log.e(TAG, "Gagal startListening: ${e.message}")
                 closePipeStreams()
                 initSpeechRecognizer()
-                mainHandler.postDelayed({
-                    if (!isSpeaking) {
-                        try {
-                            speechRecognizer?.startListening(buildBaseRecognizerIntent())
-                        } catch (_: Exception) {
-                        }
-                    }
-                }, 1000L)
+                startListeningSafe(1000L)
             }
-        }, delayMs)
+        }
+        mainHandler.postDelayed(startListenRunnable!!, delayMs)
     }
 
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
@@ -976,10 +1014,13 @@ class JarvisService : Service(), RecognitionListener {
         if (isSpeaking) return
         closePipeWriteOnly()
 
-        if (useAudioPipe && (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_AUDIO)) {
+        val elapsedSinceStart = SystemClock.elapsedRealtime() - lastListenStartTime
+        if (useAudioPipe && isAudioLoopRunning && elapsedSinceStart > 150L &&
+            (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_AUDIO)
+        ) {
             pipeErrorCount++
             if (pipeErrorCount >= MAX_PIPE_ERRORS) {
-                Log.w(TAG, "Google App menolak EXTRA_AUDIO_SOURCE, beralih ke mode mic standar")
+                Log.w(TAG, "Google App menolak EXTRA_AUDIO_SOURCE, Voice Lock menahan perintah")
                 useAudioPipe = false
                 VoicePrintManager.setPipeStatus(this, "fallback_google")
                 stopAudioEngine()
@@ -988,8 +1029,8 @@ class JarvisService : Service(), RecognitionListener {
 
         val delay = when (error) {
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 800L
-            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 200L
-            else -> 600L
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 250L
+            else -> 650L
         }
         startListeningSafe(delay)
     }
@@ -1017,6 +1058,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onDestroy() {
+        cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
         stopAudioEngine()
