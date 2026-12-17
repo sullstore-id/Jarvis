@@ -53,8 +53,13 @@ class JarvisAccessibilityService : AccessibilityService() {
         var typedEditBottom: Int = 0,
         var searchResultPolls: Int = 0,
         var contactClickAttempts: Int = 0,
+        var useTapFallbackContact: Boolean = false,
         var waitChatPolls: Int = 0,
+        var callIconAttempts: Int = 0,
+        var useTapFallbackCallIcon: Boolean = false,
+        var chooserClicks: Int = 0,
         var confirmClicks: Int = 0,
+        var useTapFallbackConfirm: Boolean = false,
         var confirmPolls: Int = 0
     )
 
@@ -97,8 +102,8 @@ class JarvisAccessibilityService : AccessibilityService() {
         private const val STAGE_WA_PICK_CHAT = 2
         private const val STAGE_WA_CLICK_CALL_ICON = 3
         private const val STAGE_WA_CONFIRM_CALL = 4
-        private const val WA_CALL_TIMEOUT_FULL_MS = 16500L
-        private const val WA_CALL_TIMEOUT_CONFIRM_MS = 6000L
+        private const val WA_CALL_TIMEOUT_FULL_MS = 18500L
+        private const val WA_CALL_TIMEOUT_CONFIRM_MS = 9500L
 
         private const val AUTO_SCROLL_POLL_MS = 380L
         private const val AUTO_SCROLL_COOLDOWN_MS = 2300L
@@ -339,14 +344,12 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (elapsed > maxTimeout) {
             Log.w(TAG, "Auto call WA timeout di stage=${session.stage}")
             stopWhatsAppCallSession()
-            if (!session.startAtConfirmOnly) {
-                DynamicBarController.show(
-                    this,
-                    "Gagal menelepon ${session.contactName} otomatis.",
-                    DynamicBarController.STATE_LISTENING
-                )
-                DynamicBarController.hideWithDelay(1900L)
-            }
+            DynamicBarController.show(
+                this,
+                "Timeout di tahap ${session.stage} (${session.contactName})",
+                DynamicBarController.STATE_LISTENING
+            )
+            DynamicBarController.hideWithDelay(2200L)
             return
         }
 
@@ -356,16 +359,34 @@ class JarvisAccessibilityService : AccessibilityService() {
             return
         }
 
+        val (screenW, screenH) = getRealScreenSize()
+        val nodes = collectVisibleNodes(root, maxNodes = 260)
         val activePkg = root.packageName?.toString() ?: ""
+
         if (activePkg != session.targetPackage) {
+            // Tangani chooser Android / dialog aplikasi Kontak yang menawarkan WhatsApp
+            if (isSystemChooserOrContactDialog(activePkg) && session.chooserClicks < 3) {
+                val chooserBtn = findSystemWhatsAppChooserButton(nodes, session.targetPackage)
+                if (chooserBtn != null) {
+                    val clicked = performClickOrTap(chooserBtn, forceTap = session.chooserClicks > 0)
+                    Log.d(TAG, "Klik chooser sistem ($activePkg): ok=$clicked")
+                    if (clicked) {
+                        session.chooserClicks++
+                        DynamicBarController.show(
+                            this,
+                            "Memilih WhatsApp...",
+                            DynamicBarController.STATE_LISTENING
+                        )
+                        scheduleNextWaCallPoll(850L)
+                        return
+                    }
+                }
+            }
             scheduleNextWaCallPoll(550L)
             return
         }
 
-        val (screenW, screenH) = getRealScreenSize()
-        val nodes = collectVisibleNodes(root, maxNodes = 260)
-
-        // Pengaman utama: jika layar panggilan aktif sudah terbuka, langsung hentikan!
+        // Pengaman utama: jika layar panggilan aktif sudah terbuka, langsung berhenti
         if (isWhatsAppCallScreenActive(nodes)) {
             Log.d(TAG, "Layar panggilan WA aktif ke ${session.contactName}, watcher berhenti.")
             stopWhatsAppCallSession()
@@ -380,7 +401,6 @@ class JarvisAccessibilityService : AccessibilityService() {
 
         when (session.stage) {
             STAGE_WA_OPEN_SEARCH -> {
-                // Kalau kolom cari WA sudah terbuka, langsung ketik
                 if (findWaSearchEditText(nodes, screenH) != null) {
                     session.stage = STAGE_WA_TYPE_CONTACT
                     scheduleNextWaCallPoll(250L)
@@ -389,7 +409,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
                 if (session.searchClicks < 3) {
                     val trigger = findWaSearchTrigger(nodes, screenW, screenH)
-                    if (trigger != null && performClickOnNode(trigger)) {
+                    if (trigger != null && performClickOrTap(trigger, forceTap = session.searchClicks > 0)) {
                         session.searchClicks++
                         session.stage = STAGE_WA_TYPE_CONTACT
                         DynamicBarController.show(
@@ -438,31 +458,40 @@ class JarvisAccessibilityService : AccessibilityService() {
                     )
                     scheduleNextWaCallPoll(1100L)
                 } else {
-                    performClickOnNode(editNode)
+                    performClickOrTap(editNode, forceTap = true)
                     scheduleNextWaCallPoll(600L)
                 }
             }
 
             STAGE_WA_PICK_CHAT -> {
                 val contactNode = findWaContactRow(nodes, screenH, session.contactName, session.typedEditBottom)
-                if (contactNode != null) {
-                    val clicked = performClickOnNode(contactNode)
-                    Log.d(TAG, "Klik hasil kontak WA '${session.contactName}': ok=$clicked")
+                if (contactNode != null && session.contactClickAttempts < 3) {
+                    val clicked = performClickOrTap(contactNode, forceTap = session.useTapFallbackContact)
+                    Log.d(
+                        TAG,
+                        "Klik hasil kontak WA '${session.contactName}' (tap=${session.useTapFallbackContact}): ok=$clicked"
+                    )
                     if (clicked) {
                         session.contactClickAttempts++
+                        session.useTapFallbackContact = true
                         session.stage = STAGE_WA_CLICK_CALL_ICON
                         session.waitChatPolls = 0
+                        DynamicBarController.show(
+                            this,
+                            "Ketemu! Membuka ${session.contactName}...",
+                            DynamicBarController.STATE_LISTENING
+                        )
                         scheduleNextWaCallPoll(950L)
                         return
                     }
                 }
 
                 session.searchResultPolls++
-                if (session.searchResultPolls >= 5) {
+                if (session.searchResultPolls >= 8) {
                     stopWhatsAppCallSession()
                     DynamicBarController.show(
                         this,
-                        "Kontak ${session.contactName} tidak ditemukan.",
+                        "Kontak ${session.contactName} tidak bisa diklik.",
                         DynamicBarController.STATE_LISTENING
                     )
                     DynamicBarController.hideWithDelay(2200L)
@@ -472,9 +501,17 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
 
             STAGE_WA_CLICK_CALL_ICON -> {
-                if (!isInsideWhatsAppChat(nodes, screenH)) {
+                // Jika pop-up konfirmasi/menu panggilan sudah kebuka, langsung pindah ke konfirmasi
+                if (findWaCallConfirmOrMenuButton(nodes, screenH, session.isVideo) != null) {
+                    session.stage = STAGE_WA_CONFIRM_CALL
+                    session.confirmPolls = 0
+                    scheduleNextWaCallPoll(200L)
+                    return
+                }
+
+                if (!isInsideWhatsAppChatOrContact(nodes, screenH)) {
                     session.waitChatPolls++
-                    if (session.waitChatPolls >= 2 && session.contactClickAttempts < 2) {
+                    if (session.waitChatPolls >= 2 && session.contactClickAttempts < 3) {
                         session.stage = STAGE_WA_PICK_CHAT
                     }
                     scheduleNextWaCallPoll(650L)
@@ -482,17 +519,25 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }
 
                 val callIcon = findWaCallIcon(nodes, screenW, screenH, session.isVideo)
-                if (callIcon != null && performClickOnNode(callIcon)) {
-                    Log.d(TAG, "Klik ikon telepon WA (video=${session.isVideo}) berhasil")
-                    session.stage = STAGE_WA_CONFIRM_CALL
-                    session.confirmPolls = 0
-                    DynamicBarController.show(
-                        this,
-                        "Memanggil ${session.contactName}...",
-                        DynamicBarController.STATE_LISTENING
+                if (callIcon != null && session.callIconAttempts < 3) {
+                    val clicked = performClickOrTap(callIcon, forceTap = session.useTapFallbackCallIcon)
+                    Log.d(
+                        TAG,
+                        "Klik ikon telepon WA (video=${session.isVideo}, tap=${session.useTapFallbackCallIcon}): ok=$clicked"
                     )
-                    scheduleNextWaCallPoll(750L)
-                    return
+                    if (clicked) {
+                        session.callIconAttempts++
+                        session.useTapFallbackCallIcon = true
+                        session.stage = STAGE_WA_CONFIRM_CALL
+                        session.confirmPolls = 0
+                        DynamicBarController.show(
+                            this,
+                            "Klik ikon telepon...",
+                            DynamicBarController.STATE_LISTENING
+                        )
+                        scheduleNextWaCallPoll(750L)
+                        return
+                    }
                 }
 
                 scheduleNextWaCallPoll(600L)
@@ -500,21 +545,58 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             STAGE_WA_CONFIRM_CALL -> {
                 val confirmBtn = findWaCallConfirmOrMenuButton(nodes, screenH, session.isVideo)
-                if (confirmBtn != null && session.confirmClicks < 2) {
-                    val clicked = performClickOnNode(confirmBtn)
-                    Log.d(TAG, "Klik tombol konfirmasi/menu panggilan WA: ok=$clicked")
+                if (confirmBtn != null && session.confirmClicks < 3) {
+                    val clicked = performClickOrTap(confirmBtn, forceTap = session.useTapFallbackConfirm)
+                    Log.d(
+                        TAG,
+                        "Klik tombol konfirmasi WA (tap=${session.useTapFallbackConfirm}): ok=$clicked"
+                    )
                     if (clicked) {
                         session.confirmClicks++
+                        session.useTapFallbackConfirm = true
+                        DynamicBarController.show(
+                            this,
+                            "Konfirmasi Panggil...",
+                            DynamicBarController.STATE_LISTENING
+                        )
                         scheduleNextWaCallPoll(750L)
                         return
                     }
                 }
 
+                // Jika Jalur 1 langsung masuk halaman chat/info kontak (tanpa pop-up), klik ikon telepon otomatis
+                if (session.startAtConfirmOnly &&
+                    session.confirmClicks == 0 &&
+                    session.callIconAttempts < 2 &&
+                    isInsideWhatsAppChatOrContact(nodes, screenH)
+                ) {
+                    session.stage = STAGE_WA_CLICK_CALL_ICON
+                    session.waitChatPolls = 0
+                    scheduleNextWaCallPoll(350L)
+                    return
+                }
+
+                // Jika klik ikon telepon pertama belum memunculkan dialog, ulangi dengan tap koordinat
+                if (!session.startAtConfirmOnly &&
+                    session.confirmClicks == 0 &&
+                    session.callIconAttempts == 1 &&
+                    session.confirmPolls >= 2 &&
+                    isInsideWhatsAppChatOrContact(nodes, screenH)
+                ) {
+                    session.stage = STAGE_WA_CLICK_CALL_ICON
+                    scheduleNextWaCallPoll(300L)
+                    return
+                }
+
                 session.confirmPolls++
-                val maxPolls = if (session.startAtConfirmOnly) 5 else 6
-                if (session.confirmPolls >= maxPolls) {
+                if (session.confirmPolls >= 8) {
                     stopWhatsAppCallSession()
-                    DynamicBarController.hideWithDelay(1200L)
+                    DynamicBarController.show(
+                        this,
+                        "Tombol Panggil tidak terdeteksi.",
+                        DynamicBarController.STATE_LISTENING
+                    )
+                    DynamicBarController.hideWithDelay(1800L)
                     return
                 }
                 scheduleNextWaCallPoll(650L)
@@ -522,10 +604,74 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isSystemChooserOrContactDialog(pkg: String): Boolean {
+        val lower = pkg.lowercase(Locale.ROOT)
+        return lower == "android" ||
+            lower.contains("intentresolver") ||
+            lower.contains("contacts") ||
+            lower.contains("dialer") ||
+            lower.contains("telecom")
+    }
+
+    private fun findSystemWhatsAppChooserButton(
+        nodes: List<AccessibilityNodeInfo>,
+        targetPackage: String
+    ): AccessibilityNodeInfo? {
+        val isBiz = targetPackage == "com.whatsapp.w4b"
+        var hasWhatsAppOnScreen = false
+        for (n in nodes) {
+            val t = "${n.text ?: ""} ${n.contentDescription ?: ""}".lowercase(Locale.ROOT)
+            if (t.contains("whatsapp")) {
+                hasWhatsAppOnScreen = true
+                break
+            }
+        }
+        if (!hasWhatsAppOnScreen) return null
+
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val blocked = setOf("batal", "batalkan", "cancel", "tidak", "no", "tutup", "close", "tolak", "hapus")
+
+        for (node in nodes) {
+            if (node.isEditable) continue
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val combined = "$txt $desc".trim()
+            if (combined.isEmpty() || txt.length > 42) continue
+            if (txt in blocked || desc in blocked) continue
+
+            var score = 0
+            if (combined.contains("panggilan suara") && combined.contains("whatsapp")) {
+                score = 140
+            } else if (isBiz && combined.contains("whatsapp") &&
+                (combined.contains("business") || combined.contains("bisnis"))
+            ) {
+                score = 135
+            } else if (!isBiz && combined == "whatsapp") {
+                score = 125
+            } else if (combined.contains("hanya sekali") || combined.contains("just once")) {
+                score = 120
+            } else if (combined.contains("selalu") || combined.contains("always")) {
+                score = 110
+            } else if (combined.contains("whatsapp")) {
+                score = 100
+            }
+
+            if (score > 0 && (node.isClickable || node.parent?.isClickable == true)) {
+                score += 10
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = node
+            }
+        }
+        return best
+    }
+
     private fun isWhatsAppCallScreenActive(nodes: List<AccessibilityNodeInfo>): Boolean {
         var hasCancelDialogBtn = false
         var hasActiveCallSignal = false
-        var hasHangupOrMute = false
+        var hasCallControls = false
 
         for (node in nodes) {
             val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
@@ -533,27 +679,34 @@ class JarvisAccessibilityService : AccessibilityService() {
             val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
             val combined = "$txt $desc $id"
 
-            if (txt == "batal" || txt == "cancel" || desc == "batal" || desc == "cancel") {
+            if (txt == "batal" || txt == "batalkan" || txt == "cancel" ||
+                desc == "batal" || desc == "cancel"
+            ) {
                 hasCancelDialogBtn = true
             }
             if (combined.contains("akhiri panggilan") || combined.contains("end call") ||
                 combined.contains("tutup telepon") || combined.contains("hang up") ||
                 combined.contains("bisukan") || combined.contains("unmute") ||
-                combined.contains("pengeras suara") || combined.contains("speaker")
+                combined.contains("pengeras suara") ||
+                id.contains("call_control") || id.contains("end_call_btn") ||
+                id.contains("mute_btn") || id.contains("speaker_btn") ||
+                id.contains("audio_route")
             ) {
-                hasHangupOrMute = true
+                hasCallControls = true
             }
             if (txt == "memanggil" || txt.startsWith("memanggil...") ||
                 txt == "berdering" || txt.startsWith("berdering...") ||
+                txt == "menghubungkan" || txt.startsWith("menghubungkan...") ||
                 txt == "calling" || txt.startsWith("calling...") ||
-                txt == "ringing" || txt.startsWith("ringing...")
+                txt == "ringing" || txt.startsWith("ringing...") ||
+                txt == "connecting" || txt.startsWith("connecting...")
             ) {
                 hasActiveCallSignal = true
             }
         }
 
         if (hasCancelDialogBtn) return false
-        return hasHangupOrMute || hasActiveCallSignal
+        return hasCallControls || hasActiveCallSignal
     }
 
     private fun findWaSearchEditText(
@@ -592,7 +745,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         for (node in nodes) {
             node.getBoundsInScreen(rect)
             if (rect.width() <= 0 || rect.height() <= 0) continue
-            // Cari hanya di zona atas (menghindari tombol melayang Meta AI di kanan bawah)
             if (rect.centerY() > screenH * 0.28f) continue
 
             val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
@@ -651,12 +803,21 @@ class JarvisAccessibilityService : AccessibilityService() {
             "tanya meta ai", "ask meta ai", "batal", "cancel", "hapus", "clear"
         )
 
-        val effectiveTop = maxOf(minTopY, (screenH * 0.12f).toInt())
+        val safeEditBottom = if (minTopY in 1..(screenH * 0.35f).toInt()) {
+            minTopY
+        } else {
+            (screenH * 0.14f).toInt()
+        }
+        val effectiveTop = maxOf(safeEditBottom, (screenH * 0.12f).toInt())
 
         for (node in nodes) {
             if (node.isEditable) continue
-            val rawText = node.text?.toString()?.trim() ?: continue
-            if (rawText.length < 2 || rawText.length > 48) continue
+            val rawText = if (!node.text.isNullOrBlank()) {
+                node.text.toString().trim()
+            } else {
+                node.contentDescription?.toString()?.substringBefore(",")?.trim() ?: ""
+            }
+            if (rawText.length < 2 || rawText.length > 56) continue
 
             val lower = rawText.lowercase(Locale("id", "ID"))
             if (lower in skipExact) continue
@@ -680,6 +841,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (score < 55) continue
 
             if (id.contains("conversations_row_contact_name") ||
+                id.contains("contactpicker_row_name") ||
                 id.contains("contact_name") ||
                 id.contains("title") ||
                 id.contains("name")
@@ -696,18 +858,21 @@ class JarvisAccessibilityService : AccessibilityService() {
         return bestNode
     }
 
-    private fun isInsideWhatsAppChat(nodes: List<AccessibilityNodeInfo>, screenH: Int): Boolean {
+    private fun isInsideWhatsAppChatOrContact(nodes: List<AccessibilityNodeInfo>, screenH: Int): Boolean {
         val rect = Rect()
         for (node in nodes) {
             node.getBoundsInScreen(rect)
             val id = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
             val cls = node.className?.toString() ?: ""
 
             if (rect.centerY() < screenH * 0.22f && (node.isEditable || cls.contains("EditText", ignoreCase = true))) {
                 return false
             }
             if (id.contains("conversation_contact_name") || id.contains("entry") ||
-                id.contains("voice_note_btn") || id.contains("compose")
+                id.contains("voice_note_btn") || id.contains("compose") ||
+                id.contains("contact_info") || id.contains("action_call") ||
+                txt == "info kontak" || txt == "contact info"
             ) {
                 return true
             }
@@ -731,13 +896,18 @@ class JarvisAccessibilityService : AccessibilityService() {
         val rect = Rect()
 
         for (node in nodes) {
+            if (node.isEditable) continue
             node.getBoundsInScreen(rect)
             if (rect.width() <= 0 || rect.height() <= 0) continue
-            if (rect.centerY() > screenH * 0.16f || rect.centerX() < screenW * 0.48f) continue
+
+            val inTopRightBar = rect.centerY() <= screenH * 0.20f && rect.centerX() >= screenW * 0.38f
+            val inContactProfileArea = rect.centerY() > screenH * 0.20f && rect.centerY() <= screenH * 0.62f
+            if (!inTopRightBar && !inContactProfileArea) continue
 
             val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
             val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
-            val combined = "$desc $id"
+            val combined = "$desc $txt $id"
 
             if (combined.contains("kembali") || combined.contains("back") ||
                 combined.contains("opsi lainnya") || combined.contains("more options") ||
@@ -748,21 +918,25 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             var score = 0
             if (isVideo) {
-                if (id.contains("menuitem_video") || id.contains("video_call")) {
-                    score = 130
-                } else if (desc.contains("panggilan video") || desc.contains("video call")) {
-                    score = 120
+                if (inTopRightBar && (id.contains("menuitem_video") || id.contains("video_call"))) {
+                    score = 135
+                } else if (inTopRightBar && (desc.contains("panggilan video") || desc.contains("video call"))) {
+                    score = 125
+                } else if (inContactProfileArea && (txt == "video" || desc == "video" || desc.contains("video call") || desc.contains("panggilan video"))) {
+                    score = 115
                 }
             } else {
                 if (combined.contains("video")) continue
-                if (id.contains("menuitem_call") || id.contains("audio_call") || id.contains("voice_call")) {
-                    score = 130
-                } else if (desc.contains("panggilan suara") || desc.contains("voice call") || desc.contains("audio call")) {
-                    score = 125
-                } else if (desc == "panggilan" || desc == "telepon" || desc == "telpon" || desc == "call") {
-                    score = 105
-                } else if (desc.contains("panggilan") || desc.contains("call")) {
-                    score = 85
+                if (inTopRightBar && (id.contains("menuitem_call") || id.contains("audio_call") || id.contains("voice_call") || id.contains("action_call"))) {
+                    score = 135
+                } else if (inTopRightBar && (desc.contains("panggilan suara") || desc.contains("voice call") || desc.contains("audio call"))) {
+                    score = 128
+                } else if (inTopRightBar && (desc == "panggilan" || desc == "telepon" || desc == "telpon" || desc == "call")) {
+                    score = 112
+                } else if (inContactProfileArea && (txt == "audio" || txt == "suara" || txt == "telepon" || txt == "panggilan" || txt == "call" || id.contains("call_btn") || id.contains("action_call"))) {
+                    score = 110
+                } else if (inTopRightBar && (desc.contains("panggilan") || desc.contains("call"))) {
+                    score = 90
                 }
             }
 
@@ -787,14 +961,20 @@ class JarvisAccessibilityService : AccessibilityService() {
         var bestScore = 0
         val rect = Rect()
 
-        val blocked = listOf(
-            "batal", "cancel", "tidak", "no", "tolak", "decline", "akhiri", "end", "tutup", "close"
+        val blockedExact = setOf(
+            "batal", "batalkan", "cancel", "tidak", "no", "tolak", "decline",
+            "akhiri", "end", "tutup", "close", "hapus", "clear"
         )
 
         var hasCancelDialog = false
         for (n in nodes) {
             val t = n.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
-            if (t == "batal" || t == "cancel") {
+            val d = n.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            if (t == "batal" || t == "batalkan" || t == "cancel" ||
+                d == "batal" || d == "cancel" ||
+                t.contains("mulai panggilan") || t.contains("start voice call") ||
+                t.contains("start video call") || t.contains("pilih jenis panggilan")
+            ) {
                 hasCancelDialog = true
                 break
             }
@@ -806,33 +986,59 @@ class JarvisAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
             val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
             if (txt.isEmpty() && desc.isEmpty()) continue
-            if (txt.length > 26) continue
+            if (txt.length > 32) continue
 
-            val combined = "$txt $desc $id"
-            if (blocked.any { txt == it || desc == it }) continue
+            if (txt in blockedExact || desc in blockedExact) continue
 
             node.getBoundsInScreen(rect)
             if (rect.width() <= 0 || rect.height() <= 0) continue
+            if (rect.centerY() < screenH * 0.14f) continue
 
+            val combined = "$txt $desc $id"
             var score = 0
+
             if (hasCancelDialog) {
-                // Dialog konfirmasi "Mulai panggilan suara?" -> cari tombol positif
-                if (txt == "panggil" || txt == "call" || txt == "telepon" || txt == "mulai" || txt == "start" || txt == "hubungi") {
-                    score = 130
-                } else if (id.contains("button1") || id.contains("positive")) {
-                    score = 115
+                // Dialog atau BottomSheet konfirmasi panggilan: cari tombol positif
+                if (isVideo) {
+                    if (txt.contains("panggilan video") || txt.contains("video call") || txt == "video") {
+                        score = 135
+                    } else if (txt == "panggil" || txt == "mulai" || txt == "start" || txt == "ya" || txt == "oke" || txt == "ok" || txt == "lanjut" || txt == "lanjutkan") {
+                        score = 128
+                    }
+                } else {
+                    if (!combined.contains("video")) {
+                        if (txt == "panggil" || txt == "telepon" || txt == "telpon" || txt == "call" ||
+                            txt == "mulai" || txt == "start" || txt == "hubungi" ||
+                            txt == "panggilan suara" || txt == "voice call"
+                        ) {
+                            score = 135
+                        } else if (txt == "ya" || txt == "yes" || txt == "oke" || txt == "ok" ||
+                            txt == "lanjut" || txt == "lanjutkan" || txt == "continue"
+                        ) {
+                            score = 124
+                        } else if (id.contains("button1") || id.contains("positive") ||
+                            id.contains("confirm") || id.contains("call_button") ||
+                            id.contains("start_call")
+                        ) {
+                            score = 120
+                        }
+                    }
                 }
             } else {
-                // Menu pilihan dari ikon telepon gabungan
-                if (rect.centerY() < screenH * 0.60f) {
-                    if (isVideo) {
-                        if (txt.contains("panggilan video") || txt.contains("video call") || desc.contains("panggilan video") || desc.contains("video call")) {
-                            score = 120
-                        }
-                    } else {
-                        if (!combined.contains("video") && (txt.contains("panggilan suara") || txt.contains("voice call") || desc.contains("panggilan suara") || desc.contains("voice call"))) {
-                            score = 120
-                        }
+                // Menu pilihan suara/video (termasuk BottomSheet di bagian bawah layar)
+                if (isVideo) {
+                    if (txt.contains("panggilan video") || txt.contains("video call") ||
+                        desc.contains("panggilan video") || desc.contains("video call")
+                    ) {
+                        score = 125
+                    }
+                } else {
+                    if (!combined.contains("video") &&
+                        (txt.contains("panggilan suara") || txt.contains("voice call") ||
+                            txt.contains("audio call") || desc.contains("panggilan suara") ||
+                            desc.contains("voice call"))
+                    ) {
+                        score = 125
                     }
                 }
             }
@@ -1037,7 +1243,6 @@ class JarvisAccessibilityService : AccessibilityService() {
     private fun pollAutoScrollStep() {
         if (!autoScroll.enabled) return
 
-        // Jangan tabrakan dengan Auto Search atau Auto Call WA
         if (activeSearch != null || activeWaCall != null) {
             scheduleNextAutoScrollPoll(650L)
             return
@@ -1679,6 +1884,14 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
         return bestNode
+    }
+
+    private fun performClickOrTap(node: AccessibilityNodeInfo, forceTap: Boolean): Boolean {
+        return if (forceTap) {
+            tapNodeCenter(node)
+        } else {
+            performClickOnNode(node)
+        }
     }
 
     private fun performClickOnNode(node: AccessibilityNodeInfo): Boolean {
