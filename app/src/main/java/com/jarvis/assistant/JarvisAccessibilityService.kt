@@ -80,12 +80,14 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         overlayController?.hide()
+        DynamicBarController.onAccessibilityServiceStopping()
         instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         overlayController?.hide()
+        DynamicBarController.onAccessibilityServiceStopping()
         mainHandler.removeCallbacksAndMessages(null)
         instance = null
         super.onDestroy()
