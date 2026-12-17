@@ -52,7 +52,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="1. Panggil: 'Jarvis bangun' / 'Halo Jarvis'\n2. Buka Kunci: 'Jarvis buka kunci' / 'Buka HP'\n3. Cari: 'Jarvis cari ... di TikTok / Google / IG / Maps'\n4. Baterai: 'Jarvis sisa baterai' / 'Cek baterai'\n5. Tanggal: 'Jarvis hari ini tanggal berapa' / 'Hari apa'\n6. Waktu: 'Jarvis sekarang jam berapa'\n7. Senter: 'Jarvis hidupkan senter' / 'Matikan senter'\n8. Kunci HP: 'Jarvis matikan HP' / 'Kunci HP'\n9. Aplikasi: 'Buka TikTok' / 'Jarvis keluar aplikasi'"
+                android:text="1. Panggil: 'Jarvis bangun' / 'Halo Jarvis'\n2. Buka Kunci: 'Jarvis buka kunci' / 'Buka HP'\n3. Cari: 'Jarvis cari ... di TikTok / Google / IG / Maps'\n4. Video: 'Jarvis lanjut / balik / like / jeda / komentar'\n5. Navigasi: 'Jarvis kembali / buka recent / notifikasi'\n6. Auto Scroll: 'Jarvis auto scroll' / 'Auto scroll 15 detik' / 'Matikan auto scroll'\n7. Baterai: 'Jarvis sisa baterai' / 'Cek baterai'\n8. Tanggal: 'Jarvis hari ini tanggal berapa' / 'Hari apa'\n9. Waktu: 'Jarvis sekarang jam berapa'\n10. Senter: 'Jarvis hidupkan senter' / 'Matikan senter'\n11. Kunci HP: 'Jarvis matikan HP' / 'Kunci HP'\n12. Aplikasi: 'Buka TikTok' / 'Jarvis keluar aplikasi'"
                 android:textColor="#ECEFF1"
                 android:textSize="13sp"
                 android:lineSpacingExtra="4dp" />
