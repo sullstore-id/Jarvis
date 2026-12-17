@@ -74,6 +74,12 @@
             android:name=".UnlockSetupActivity"
             android:exported="false"
             android:screenOrientation="portrait" />
+                <!-- Activity pengaturan titik Auto Clicker Telepon & VC WhatsApp -->
+        <activity
+            android:name=".WaCallSetupActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
 
         <!-- Service utama Jarvis -->
         <service
