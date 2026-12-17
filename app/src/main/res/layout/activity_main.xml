@@ -99,6 +99,18 @@
             android:textColor="#00E5FF"
             android:textSize="14sp"
             android:textStyle="bold" />
+        
+                <Button
+            android:id="@+id/btnWaCallSetup"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#131A2A"
+            android:text="Atur Titik Telepon WA (Auto Clicker)"
+            android:textAllCaps="false"
+            android:textColor="#00E5FF"
+            android:textSize="14sp"
+            android:textStyle="bold" />
 
         <Button
             android:id="@+id/btnVoiceLock"
