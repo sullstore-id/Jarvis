@@ -89,6 +89,12 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- Activity pengaturan Mode Waspada & Perisai Sandi -->
+        <activity
+            android:name=".GuardShieldSetupActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
         <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
