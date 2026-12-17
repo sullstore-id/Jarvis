@@ -52,6 +52,7 @@ class JarvisService : Service(), RecognitionListener {
     private var isListeningCommand = false
     private var isServiceInitialized = false
     private var lastWakeTriggerTime = 0L
+    private var lastMediaTriggerTime = 0L
     private var lastListenStartTime = 0L
     private var pendingAfterSpeakAction: (() -> Unit)? = null
     private var commandTimeoutRunnable: Runnable? = null
@@ -80,6 +81,7 @@ class JarvisService : Service(), RecognitionListener {
         private const val NOTIFICATION_ID = 101
         private const val COMMAND_WINDOW_MS = 8500L
         private const val WAKE_COOLDOWN_MS = 3500L
+        private const val MEDIA_COOLDOWN_MS = 900L
         private const val MAX_PIPE_ERRORS = 8
     }
 
@@ -633,7 +635,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0*. Perintah Auto Search langsung: "Jarvis cari ... di TikTok / Google / IG / Maps / dll"
+        // 0*. Perintah Auto Search langsung (dicek sebelum media supaya "cari tutorial scroll di yt" aman)
         if (isFinal && text.contains("jarvis")) {
             val searchReq = AutoSearchManager.parseCommand(this, text)
             if (searchReq != null) {
@@ -642,6 +644,20 @@ class JarvisService : Service(), RecognitionListener {
                 cancelCommandTimeout()
                 isListeningCommand = false
                 performVoiceSearch(searchReq, isScreenLockedOrOff)
+                return
+            }
+        }
+
+        // 0**. Perintah Kontrol Video & Auto Scroll (TikTok, YouTube Shorts, Instagram Reels)
+        if (isFinal && text.contains("jarvis")) {
+            val mediaCmd = MediaControlManager.parseCommand(text)
+            if (mediaCmd != null) {
+                if (now - lastMediaTriggerTime < MEDIA_COOLDOWN_MS) return
+                if (!verifyCurrentVoice(isPartial = false)) return
+                lastMediaTriggerTime = now
+                cancelCommandTimeout()
+                isListeningCommand = false
+                performMediaCommand(mediaCmd, isScreenLockedOrOff)
                 return
             }
         }
@@ -776,6 +792,81 @@ class JarvisService : Service(), RecognitionListener {
             isListeningCommand = false
             executeVoiceCommand(text)
         }
+    }
+
+    private fun performMediaCommand(
+        cmd: MediaControlManager.MediaCommand,
+        isScreenLockedOrOff: Boolean
+    ) {
+        if (cmd.type == MediaControlManager.ActionType.AUTO_SCROLL_OFF) {
+            JarvisAccessibilityService.stopAutoScroll()
+            speak("Auto scroll dimatikan", enterCommandModeAfter = false)
+            return
+        }
+
+        if (isScreenLockedOrOff) {
+            wakeUpDeviceScreen(unlock = false)
+            speak("Buka kunci layar dulu ya tuan", enterCommandModeAfter = false)
+            return
+        }
+
+        if (JarvisAccessibilityService.instance == null) {
+            speak("Aksesibilitas Jarvis belum aktif, Tuan", enterCommandModeAfter = false)
+            return
+        }
+
+        when (cmd.type) {
+            MediaControlManager.ActionType.AUTO_SCROLL_SMART -> {
+                JarvisAccessibilityService.startAutoScroll(timerSeconds = 0)
+                speak("Auto scroll aktif, tunggu video habis", enterCommandModeAfter = false)
+            }
+            MediaControlManager.ActionType.AUTO_SCROLL_TIMER -> {
+                JarvisAccessibilityService.startAutoScroll(timerSeconds = cmd.timerSeconds)
+                speak("Auto scroll setiap ${cmd.timerSeconds} detik aktif", enterCommandModeAfter = false)
+            }
+            MediaControlManager.ActionType.AUTO_SCROLL_OFF -> {
+                JarvisAccessibilityService.stopAutoScroll()
+                speak("Auto scroll dimatikan", enterCommandModeAfter = false)
+            }
+            // Aksi langsung: cukup kilasan HUD Dynamic Bar supaya tidak mengganggu suara video
+            MediaControlManager.ActionType.SCROLL_NEXT -> {
+                JarvisAccessibilityService.scrollNext()
+                showHudFlash("Video berikutnya")
+            }
+            MediaControlManager.ActionType.SCROLL_PREV -> {
+                JarvisAccessibilityService.scrollPrev()
+                showHudFlash("Video sebelumnya")
+            }
+            MediaControlManager.ActionType.DOUBLE_TAP_LIKE -> {
+                JarvisAccessibilityService.likeCurrentVideo()
+                showHudFlash("Like!")
+            }
+            MediaControlManager.ActionType.TOGGLE_PLAY_PAUSE -> {
+                JarvisAccessibilityService.togglePlayPauseVideo()
+                showHudFlash("Jeda / Putar")
+            }
+            MediaControlManager.ActionType.OPEN_COMMENTS -> {
+                val ok = JarvisAccessibilityService.openCommentsPanel()
+                showHudFlash(if (ok) "Membuka komentar" else "Ikon komentar tidak ditemukan")
+            }
+            MediaControlManager.ActionType.NAV_BACK -> {
+                JarvisAccessibilityService.goBack()
+                showHudFlash("Kembali")
+            }
+            MediaControlManager.ActionType.NAV_RECENTS -> {
+                JarvisAccessibilityService.openRecents()
+                showHudFlash("Aplikasi terbaru")
+            }
+            MediaControlManager.ActionType.NAV_NOTIFICATIONS -> {
+                JarvisAccessibilityService.openNotifications()
+                showHudFlash("Panel notifikasi")
+            }
+        }
+    }
+
+    private fun showHudFlash(message: String) {
+        DynamicBarController.show(this, message, DynamicBarController.STATE_LISTENING)
+        DynamicBarController.hideWithDelay(1000L)
     }
 
     private fun performVoiceSearch(req: AutoSearchManager.SearchRequest, isScreenLockedOrOff: Boolean) {
@@ -1004,6 +1095,12 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
+        val mediaCmd = MediaControlManager.parseCommand(command)
+        if (mediaCmd != null) {
+            performMediaCommand(mediaCmd, isScreenLockedOrOff)
+            return
+        }
+
         when {
             isBatteryCommand(command) -> tellBatteryStatus()
             isDateCommand(command) -> tellCurrentDate()
@@ -1174,6 +1271,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onDestroy() {
+        JarvisAccessibilityService.stopAutoScroll()
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
