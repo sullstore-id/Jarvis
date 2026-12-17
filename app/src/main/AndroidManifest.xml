@@ -10,6 +10,14 @@
     <!-- Izin Kontak (Telepon WhatsApp Langsung) -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
 
+    <!-- Izin Control Panel (Wi-Fi, Kecerahan & Mode Senyap) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
     <uses-feature
         android:name="android.hardware.camera.flash"
         android:required="false" />
@@ -74,12 +82,12 @@
             android:name=".UnlockSetupActivity"
             android:exported="false"
             android:screenOrientation="portrait" />
-                <!-- Activity pengaturan titik Auto Clicker Telepon & VC WhatsApp -->
+
+        <!-- Activity pengaturan titik Auto Clicker Telepon & VC WhatsApp -->
         <activity
             android:name=".WaCallSetupActivity"
             android:exported="false"
             android:screenOrientation="portrait" />
-
 
         <!-- Service utama Jarvis -->
         <service
