@@ -31,10 +31,16 @@ object VoicePrintManager {
     private const val KEY_MEDIAN_F0 = "vl_median_f0"
     private const val KEY_CENTROID_HZ = "vl_centroid_hz"
     private const val KEY_SAMPLES_COUNT = "vl_samples_count"
+    private const val KEY_LAST_CHECK = "vl_last_check"
+    private const val KEY_LAST_CRASH = "last_crash_info"
+    private const val KEY_RESTART_PENDING = "vl_restart_pending"
 
     const val THRESHOLD_LOOSE = 58
     const val THRESHOLD_NORMAL = 68
     const val THRESHOLD_STRICT = 78
+
+    @Volatile
+    private var crashLoggerInstalled = false
 
     data class VoiceProfile(
         val mfccMean: DoubleArray,
@@ -47,7 +53,11 @@ object VoicePrintManager {
         val cepstralScore: Int,
         val cosineScore: Int,
         val pitchScore: Int,
-        val centroidScore: Int
+        val centroidScore: Int,
+        val testF0: Double,
+        val ownerF0: Double,
+        val semitoneDiff: Double,
+        val pitchBlocked: Boolean
     )
 
     private val melFilterbank: Array<DoubleArray> by lazy { buildMelFilterbank() }
@@ -55,13 +65,28 @@ object VoicePrintManager {
         DoubleArray(FFT_SIZE) { i -> 0.54 - 0.46 * cos(2.0 * PI * i / (FFT_SIZE - 1)) }
     }
 
+    fun installCrashLogger(context: Context) {
+        if (crashLoggerInstalled) return
+        crashLoggerInstalled = true
+        val appCtx = context.applicationContext
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val frame = throwable.stackTrace.firstOrNull()
+                val where = if (frame != null) "${frame.fileName}:${frame.lineNumber}" else "unknown"
+                val msg = "${throwable.javaClass.simpleName}: ${throwable.message ?: "tanpa pesan"} ($where)"
+                saveLastCrash(appCtx, msg)
+            } catch (_: Exception) {
+            }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
     fun extractProfile(pcm: ShortArray): VoiceProfile? {
         if (pcm.size < FFT_SIZE * 4) return null
 
-        // Konversi ke float ternormalisasi [-1.0, 1.0]
         val samples = DoubleArray(pcm.size) { pcm[it] / 32768.0 }
 
-        // Cari energi frame maksimum untuk ambang VAD (buang bagian hening)
         val frameRmsList = ArrayList<Double>()
         var offset = 0
         while (offset + FFT_SIZE <= samples.size) {
@@ -74,8 +99,8 @@ object VoicePrintManager {
             offset += HOP_SIZE
         }
         val maxRms = frameRmsList.maxOrNull() ?: 0.0
-        if (maxRms < 0.015) return null // Terlalu hening
-        val vadThreshold = max(0.014, maxRms * 0.22)
+        if (maxRms < 0.015) return null
+        val vadThreshold = max(0.014, maxRms * 0.24)
 
         val mfccSum = DoubleArray(NUM_MFCC)
         val f0Values = ArrayList<Double>()
@@ -96,12 +121,10 @@ object VoicePrintManager {
             val rms = frameRmsList[frameIdx]
             frameIdx++
             if (rms >= vadThreshold) {
-                // Salin frame mentah (tanpa pre-emphasis) untuk estimasi pitch/F0
                 for (i in 0 until FFT_SIZE) {
                     rawFrame[i] = samples[offset + i]
                 }
 
-                // Pre-emphasis + Hamming window untuk MFCC & centroid
                 real[0] = rawFrame[0] * hammingWindow[0]
                 imag[0] = 0.0
                 for (i in 1 until FFT_SIZE) {
@@ -127,7 +150,6 @@ object VoicePrintManager {
                     centroidSum += (freqMagSum / magSum)
                 }
 
-                // Energi Mel filterbank dalam skala logaritma
                 for (m in 0 until NUM_MEL) {
                     val filter = melFilterbank[m]
                     var energy = 0.0
@@ -140,16 +162,14 @@ object VoicePrintManager {
                     logMel[m] = ln(max(energy, 1e-10))
                 }
 
-                // DCT-II untuk koefisien MFCC c1..c13 (c0 diabaikan agar tahan perubahan volume)
                 for (c in 1..NUM_MFCC) {
                     var sum = 0.0
                     for (m in 0 until NUM_MEL) {
                         sum += logMel[m] * cos(PI * c * (m + 0.5) / NUM_MEL)
                     }
-                    mfccSum[c - 1] += sum * dctScale
+                    mfccSum[c - 1] = mfccSum[c - 1] + (sum * dctScale)
                 }
 
-                // Estimasi nada dasar (F0) menggunakan autokorelasi ternormalisasi
                 val f0 = estimatePitchHz(rawFrame)
                 if (f0 > 0.0) {
                     f0Values.add(f0)
@@ -162,9 +182,9 @@ object VoicePrintManager {
 
         if (voicedFrames < MIN_VOICED_FRAMES) return null
 
-        val mfccMean = DoubleArray(NUM_MFCC) { mfccSum[it] / voicedFrames }
+        val mfccMean = DoubleArray(NUM_MFCC) { mfccSum[it] / voicedFrames.toDouble() }
         val medianF0 = median(f0Values)
-        val meanCentroid = centroidSum / voicedFrames
+        val meanCentroid = centroidSum / voicedFrames.toDouble()
         if (mfccMean.any { !it.isFinite() } || !meanCentroid.isFinite()) return null
 
         return VoiceProfile(mfccMean, medianF0, meanCentroid)
@@ -176,11 +196,12 @@ object VoicePrintManager {
         for (p in profiles) {
             if (p.mfccMean.size != NUM_MFCC) return null
             for (i in 0 until NUM_MFCC) {
-                mfccMean[i] += p.mfccMean[i]
+                mfccMean[i] = mfccMean[i] + p.mfccMean[i]
             }
         }
+        val count = profiles.size.toDouble()
         for (i in 0 until NUM_MFCC) {
-            mfccMean[i] = mfccMean[i] / profiles.size.toDouble()
+            mfccMean[i] = mfccMean[i] / count
         }
         val validF0 = profiles.map { it.medianF0 }.filter { it > 0.0 }
         val mergedF0 = median(validF0)
@@ -188,37 +209,47 @@ object VoicePrintManager {
         return VoiceProfile(mfccMean, mergedF0, mergedCentroid)
     }
 
-    fun compareProfiles(owner: VoiceProfile, test: VoiceProfile): MatchResult {
-        // 1. Jarak cepstral RMS (bebas pengaruh volume)
+    fun compareProfiles(
+        owner: VoiceProfile,
+        test: VoiceProfile,
+        threshold: Int = THRESHOLD_NORMAL
+    ): MatchResult {
+        // 1. Jarak cepstral RMS (diperketat agar suara berbeda dalam ruangan sama turun drastis)
         var sqDiff = 0.0
         for (i in 0 until NUM_MFCC) {
             val d = owner.mfccMean[i] - test.mfccMean[i]
             sqDiff += d * d
         }
-        val rmsCepDist = sqrt(sqDiff / NUM_MFCC)
-        val cepstral = exp(-(rmsCepDist * rmsCepDist) / 14.0).coerceIn(0.0, 1.0)
+        val rmsCepDist = sqrt(sqDiff / NUM_MFCC.toDouble())
+        val cepstral = exp(-(rmsCepDist * rmsCepDist) / 5.5).coerceIn(0.0, 1.0)
 
-        // 2. Cosine similarity MFCC
+        // 2. Cosine similarity MFCC (lantai 0.70 agar tidak mudah lolos)
         val rawCos = cosineSimilarity(owner.mfccMean, test.mfccMean).coerceIn(-1.0, 1.0)
-        val cosNorm = ((rawCos - 0.5) / 0.5).coerceIn(0.0, 1.0)
+        val cosNorm = ((rawCos - 0.70) / 0.30).coerceIn(0.0, 1.0)
 
-        // 3. Kemiripan nada dasar (F0) dalam satuan semitone
+        // 3. Kemiripan nada dasar (F0) + gerbang batas selisih semitone
         val hasPitch = owner.medianF0 > 0.0 && test.medianF0 > 0.0
+        val semitones = if (hasPitch) abs(12.0 * log2(test.medianF0 / owner.medianF0)) else 0.0
+        val maxAllowedSemitones = when {
+            threshold >= THRESHOLD_STRICT -> 3.2
+            threshold >= THRESHOLD_NORMAL -> 4.2
+            else -> 5.5
+        }
+        val pitchBlocked = hasPitch && semitones > maxAllowedSemitones
         val pitch = if (hasPitch) {
-            val semitones = abs(12.0 * log2(test.medianF0 / owner.medianF0))
-            (1.0 - (semitones / 10.0)).coerceIn(0.0, 1.0)
+            (1.0 - (semitones / 6.0)).coerceIn(0.0, 1.0)
         } else {
             0.0
         }
 
         // 4. Kemiripan kecerahan suara (spectral centroid)
         val relCentroidDiff = abs(test.centroidHz - owner.centroidHz) / max(owner.centroidHz, 200.0)
-        val centroid = (1.0 - (relCentroidDiff / 0.8)).coerceIn(0.0, 1.0)
+        val centroid = (1.0 - (relCentroidDiff / 0.65)).coerceIn(0.0, 1.0)
 
         val finalFraction = if (hasPitch) {
-            (cepstral * 0.45) + (cosNorm * 0.25) + (pitch * 0.20) + (centroid * 0.10)
+            (cepstral * 0.35) + (cosNorm * 0.20) + (pitch * 0.35) + (centroid * 0.10)
         } else {
-            (cepstral * 0.55) + (cosNorm * 0.30) + (centroid * 0.15)
+            (cepstral * 0.45) + (cosNorm * 0.25) + (centroid * 0.10)
         }
 
         return MatchResult(
@@ -226,8 +257,16 @@ object VoicePrintManager {
             cepstralScore = (cepstral * 100.0).toInt(),
             cosineScore = (cosNorm * 100.0).toInt(),
             pitchScore = (pitch * 100.0).toInt(),
-            centroidScore = (centroid * 100.0).toInt()
+            centroidScore = (centroid * 100.0).toInt(),
+            testF0 = test.medianF0,
+            ownerF0 = owner.medianF0,
+            semitoneDiff = semitones,
+            pitchBlocked = pitchBlocked
         )
+    }
+
+    fun isMatch(result: MatchResult, threshold: Int): Boolean {
+        return !result.pitchBlocked && result.score >= threshold
     }
 
     fun saveOwnerProfile(context: Context, profile: VoiceProfile, sampleCount: Int) {
@@ -258,6 +297,7 @@ object VoicePrintManager {
             .remove(KEY_MEDIAN_F0)
             .remove(KEY_CENTROID_HZ)
             .remove(KEY_SAMPLES_COUNT)
+            .remove(KEY_LAST_CHECK)
             .putBoolean(KEY_ENABLED, false)
             .putString(KEY_PIPE_STATUS, "off")
             .apply()
@@ -299,15 +339,58 @@ object VoicePrintManager {
             .apply()
     }
 
+    fun saveLastCheck(context: Context, info: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_CHECK, info)
+            .apply()
+    }
+
+    fun getLastCheck(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_CHECK, "") ?: ""
+    }
+
+    fun saveLastCrash(context: Context, info: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_CRASH, info)
+            .commit()
+    }
+
+    fun getLastCrash(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_CRASH, "") ?: ""
+    }
+
+    fun clearLastCrash(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_LAST_CRASH)
+            .apply()
+    }
+
+    fun setRestartPending(context: Context, pending: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_RESTART_PENDING, pending)
+            .apply()
+    }
+
+    fun isRestartPending(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RESTART_PENDING, false)
+    }
+
     private fun estimatePitchHz(frame: DoubleArray): Double {
         val n = frame.size
         var mean = 0.0
         for (i in 0 until n) mean += frame[i]
-        mean /= n
+        mean /= n.toDouble()
 
         val centered = DoubleArray(n) { frame[it] - mean }
-        val minLag = SAMPLE_RATE / 400 // 40 (400 Hz)
-        val maxLag = SAMPLE_RATE / 65  // 246 (65 Hz)
+        val minLag = SAMPLE_RATE / 400
+        val maxLag = SAMPLE_RATE / 65
 
         var bestLag = -1
         var bestCorr = 0.0
@@ -335,7 +418,7 @@ object VoicePrintManager {
         }
 
         return if (bestCorr >= 0.45 && bestLag > 0) {
-            SAMPLE_RATE.toDouble() / bestLag
+            SAMPLE_RATE.toDouble() / bestLag.toDouble()
         } else {
             0.0
         }
@@ -387,12 +470,12 @@ object VoicePrintManager {
             val right = bins[m + 2]
             if (center > left) {
                 for (k in left until center) {
-                    bank[m][k] = (k - left).toDouble() / (center - left)
+                    bank[m][k] = (k - left).toDouble() / (center - left).toDouble()
                 }
             }
             if (right > center) {
                 for (k in center until right) {
-                    bank[m][k] = (right - k).toDouble() / (right - center)
+                    bank[m][k] = (right - k).toDouble() / (right - center).toDouble()
                 }
             }
         }
