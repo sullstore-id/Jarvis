@@ -66,6 +66,12 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- Activity pengaturan titik & kecepatan Auto Unlock -->
+        <activity
+            android:name=".UnlockSetupActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
         <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
@@ -74,7 +80,7 @@
             android:foregroundServiceType="microphone"
             android:stopWithTask="false" />
 
-        <!-- Service Aksesibilitas untuk Kunci HP & Keluar Aplikasi -->
+        <!-- Service Aksesibilitas untuk Kunci HP, Keluar Aplikasi & Auto Unlock -->
         <service
             android:name=".JarvisAccessibilityService"
             android:exported="true"
