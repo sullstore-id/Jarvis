@@ -83,6 +83,12 @@ class JarvisService : Service(), RecognitionListener {
         private const val WAKE_COOLDOWN_MS = 3500L
         private const val MEDIA_COOLDOWN_MS = 900L
         private const val MAX_PIPE_ERRORS = 8
+
+        private val CTRL_WORD_SS_REGEX = Regex("""\bss\b""")
+        private val CTRL_WORD_DATA_REGEX = Regex("""\bdata\b""")
+        private val CTRL_WORD_ON_REGEX = Regex("""\bon\b""")
+        private val CTRL_WORD_OFF_REGEX = Regex("""\boff\b""")
+        private val MULTI_SPACE_REGEX = Regex("""\s+""")
     }
 
     override fun onCreate() {
@@ -623,7 +629,8 @@ class JarvisService : Service(), RecognitionListener {
         val now = SystemClock.elapsedRealtime()
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
+        val isScreenOff = !powerManager.isInteractive
+        val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || isScreenOff
 
         // 0. Perintah Auto Unlock langsung
         if (isFinal && text.contains("jarvis") && isUnlockCommand(text)) {
@@ -673,6 +680,16 @@ class JarvisService : Service(), RecognitionListener {
                 performMediaCommand(mediaCmd, isScreenLockedOrOff)
                 return
             }
+        }
+
+        // 0****. Perintah Control Panel (Wi-Fi, Data, Hotspot, Pesawat, Bluetooth, Kecerahan, Volume, Screenshot)
+        if (isFinal && text.contains("jarvis") && isControlPanelCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            isListeningCommand = false
+            performControlPanelCommand(text, isScreenOff)
+            return
         }
 
         // 0A. Perintah cek baterai langsung
@@ -805,6 +822,134 @@ class JarvisService : Service(), RecognitionListener {
             isListeningCommand = false
             executeVoiceCommand(text)
         }
+    }
+
+    private fun performControlPanelCommand(command: String, isScreenOff: Boolean) {
+        if (isScreenOff && needsWakeBeforePanel(command)) {
+            wakeUpDeviceScreen(unlock = false)
+            mainHandler.postDelayed({
+                if (!isSpeaking) {
+                    ControlPanelManager.handleCommand(this, command) { reply ->
+                        speak(reply, enterCommandModeAfter = false)
+                    }
+                }
+            }, 450L)
+            return
+        }
+
+        ControlPanelManager.handleCommand(this, command) { reply ->
+            speak(reply, enterCommandModeAfter = false)
+        }
+    }
+
+    private fun isControlPanelCommand(rawText: String): Boolean {
+        val clean = rawText.lowercase(Locale("id", "ID"))
+            .replace("jarvis", " ")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        if (clean.isEmpty()) return false
+
+        if (clean.contains("buka control panel") || clean.contains("buka panel kontrol") ||
+            clean.contains("tarik panel") || clean.contains("buka quick setting") ||
+            clean.contains("tutup control panel") || clean.contains("tutup panel kontrol") ||
+            clean.contains("tutup panel")
+        ) {
+            return true
+        }
+
+        if (clean.contains("screenshot") || clean.contains("screen shot") ||
+            clean.contains("tangkap layar") || clean.contains("foto layar") ||
+            CTRL_WORD_SS_REGEX.containsMatchIn(clean)
+        ) {
+            return true
+        }
+
+        val desiredState = detectControlTurnOn(clean)
+        if ((clean.contains("senter") || clean.contains("flashlight") || clean.contains("flash")) &&
+            desiredState != null
+        ) {
+            return true
+        }
+
+        if (clean.contains("mode getar") || clean.contains("aktifkan getar") ||
+            clean.contains("mode senyap") || clean.contains("mode diam") || clean.contains("mode silent") ||
+            clean.contains("mode normal") || clean.contains("mode dering") || clean.contains("aktifkan dering")
+        ) {
+            return true
+        }
+
+        if (clean.contains("kecerahan") || clean.contains("brightness") ||
+            clean.contains("terangkan layar") || clean.contains("redupkan layar") ||
+            clean.contains("gelapkan layar") || clean.contains("layar lebih terang") ||
+            clean.contains("layar lebih redup")
+        ) {
+            return true
+        }
+
+        val isVolume = (clean.contains("volume") || clean.contains("volum") ||
+            (clean.contains("suara") && !clean.contains("telepon") &&
+                !clean.contains("telpon") && !clean.contains("panggilan"))) ||
+            clean.contains("bisukan") || clean.contains("mute") || clean.contains("unmute")
+        if (isVolume) return true
+
+        if (desiredState != null) {
+            if (clean.contains("hotspot") || clean.contains("hospot") ||
+                clean.contains("tethering") || clean.contains("penambatan") ||
+                clean.contains("mode pesawat") || clean.contains("pesawat") ||
+                clean.contains("airplane") || clean.contains("flight mode") ||
+                clean.contains("wi-fi") || clean.contains("wifi") ||
+                clean.contains("data seluler") || clean.contains("mobile data") ||
+                clean.contains("paket data") || clean.contains("cellular") ||
+                CTRL_WORD_DATA_REGEX.containsMatchIn(clean) ||
+                clean.contains("bluetooth") || clean.contains("blutut") ||
+                clean.contains("rotasi") || clean.contains("putar otomatis") || clean.contains("rotate") ||
+                clean.contains("lokasi") || clean.contains("location") || clean.contains("gps") ||
+                clean.contains("mode gelap") || clean.contains("tema gelap") || clean.contains("dark mode")
+            ) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun detectControlTurnOn(clean: String): Boolean? {
+        val turnOff = clean.contains("matikan") || clean.contains("matiin") ||
+            clean.contains("nonaktifkan") || clean.contains("tutup ") ||
+            clean.contains("mati") || CTRL_WORD_OFF_REGEX.containsMatchIn(clean)
+        val turnOn = clean.contains("hidupkan") || clean.contains("hidupin") ||
+            clean.contains("nyalakan") || clean.contains("nyalain") ||
+            clean.contains("aktifkan") || clean.contains("nyala") ||
+            CTRL_WORD_ON_REGEX.containsMatchIn(clean)
+        return when {
+            turnOff && !turnOn -> false
+            turnOn && !turnOff -> true
+            else -> null
+        }
+    }
+
+    private fun needsWakeBeforePanel(rawText: String): Boolean {
+        val clean = rawText.lowercase(Locale("id", "ID"))
+            .replace("jarvis", " ")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        return clean.contains("wifi") || clean.contains("wi-fi") ||
+            clean.contains("hotspot") || clean.contains("hospot") ||
+            clean.contains("tethering") || clean.contains("penambatan") ||
+            clean.contains("pesawat") || clean.contains("airplane") ||
+            clean.contains("flight mode") || clean.contains("bluetooth") ||
+            clean.contains("blutut") || clean.contains("data seluler") ||
+            clean.contains("mobile data") || clean.contains("paket data") ||
+            clean.contains("cellular") || CTRL_WORD_DATA_REGEX.containsMatchIn(clean) ||
+            clean.contains("lokasi") || clean.contains("location") ||
+            clean.contains("gps") || clean.contains("mode gelap") ||
+            clean.contains("tema gelap") || clean.contains("dark mode") ||
+            clean.contains("screenshot") || clean.contains("screen shot") ||
+            clean.contains("tangkap layar") || clean.contains("foto layar") ||
+            CTRL_WORD_SS_REGEX.containsMatchIn(clean) ||
+            clean.contains("control panel") || clean.contains("panel kontrol") ||
+            clean.contains("tarik panel") || clean.contains("quick setting") ||
+            clean.contains("tutup panel")
     }
 
     private fun performWhatsAppCall(
@@ -1109,7 +1254,8 @@ class JarvisService : Service(), RecognitionListener {
         Log.d(TAG, "Eksekusi perintah: $command")
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || !powerManager.isInteractive
+        val isScreenOff = !powerManager.isInteractive
+        val isScreenLockedOrOff = keyguardManager.isKeyguardLocked || isScreenOff
 
         if (isUnlockCommand(command)) {
             performVoiceUnlock(isScreenLockedOrOff)
@@ -1131,6 +1277,11 @@ class JarvisService : Service(), RecognitionListener {
         val mediaCmd = MediaControlManager.parseCommand(command)
         if (mediaCmd != null) {
             performMediaCommand(mediaCmd, isScreenLockedOrOff)
+            return
+        }
+
+        if (isControlPanelCommand(command)) {
+            performControlPanelCommand(command, isScreenOff)
             return
         }
 
@@ -1306,6 +1457,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onDestroy() {
         JarvisAccessibilityService.stopAutoScroll()
         JarvisAccessibilityService.cancelWhatsAppCall()
+        ControlPanelManager.cancelPending()
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
