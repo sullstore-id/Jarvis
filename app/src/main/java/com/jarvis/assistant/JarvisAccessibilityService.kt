@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +14,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -40,14 +42,49 @@ class JarvisAccessibilityService : AccessibilityService() {
         var typedEditRect: Rect? = null
     )
 
+    private data class AutoScrollState(
+        var enabled: Boolean = false,
+        var fallbackTimerSec: Int = 0,
+        var currentPkg: String = "",
+        var videoStartedAtMs: Long = 0L,
+        var lastSwipeAtMs: Long = 0L,
+        var lastRatio: Float = -1f,
+        var minRatioSeen: Float = 2f,
+        var maxRatioSeen: Float = -1f,
+        var ratioSawValidBar: Boolean = false,
+        var lastTimerSec: Int = -1,
+        var minTimerSecSeen: Int = Int.MAX_VALUE,
+        var maxTimerSecSeen: Int = -1,
+        var totalDurationSec: Int = -1,
+        var noBarNoticeShown: Boolean = false,
+        var endConfirmCount: Int = 0,
+        var videoFingerprint: String = ""
+    )
+
     private var activeSearch: PendingSearch? = null
     private var searchPollRunnable: Runnable? = null
+
+    private val autoScroll = AutoScrollState()
+    private var autoScrollRunnable: Runnable? = null
 
     companion object {
         private const val TAG = "JarvisAccess"
         private const val STAGE_FIND_OR_TYPE = 0
         private const val STAGE_SUBMIT = 1
         private const val SEARCH_TIMEOUT_MS = 13500L
+        private const val AUTO_SCROLL_POLL_MS = 380L
+        private const val AUTO_SCROLL_COOLDOWN_MS = 2300L
+
+        private val SUPPORTED_VIDEO_PACKAGES = setOf(
+            "com.zhiliaoapp.musically",
+            "com.ss.android.ugc.trill",
+            "com.google.android.youtube",
+            "com.instagram.android",
+            "com.instagram.lite"
+        )
+
+        private val TIME_RATIO_REGEX = Regex("""(\d{1,2}):(\d{2})\s*/\s*(\d{1,2}):(\d{2})""")
+        private val NON_LETTER_REGEX = Regex("""[^a-zA-Z]""")
 
         @Volatile
         var instance: JarvisAccessibilityService? = null
@@ -58,6 +95,21 @@ class JarvisAccessibilityService : AccessibilityService() {
             return svc.performGlobalAction(GLOBAL_ACTION_HOME)
         }
 
+        fun goBack(): Boolean {
+            val svc = instance ?: return false
+            return svc.performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+
+        fun openRecents(): Boolean {
+            val svc = instance ?: return false
+            return svc.performGlobalAction(GLOBAL_ACTION_RECENTS)
+        }
+
+        fun openNotifications(): Boolean {
+            val svc = instance ?: return false
+            return svc.performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+        }
+
         fun lockScreenNow(): Boolean {
             val svc = instance ?: return false
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -65,6 +117,49 @@ class JarvisAccessibilityService : AccessibilityService() {
             } else {
                 false
             }
+        }
+
+        fun scrollNext(): Boolean {
+            val svc = instance ?: return false
+            svc.resetAutoScrollVideoTracking()
+            return svc.dispatchVerticalSwipe(swipeUp = true)
+        }
+
+        fun scrollPrev(): Boolean {
+            val svc = instance ?: return false
+            svc.resetAutoScrollVideoTracking()
+            return svc.dispatchVerticalSwipe(swipeUp = false)
+        }
+
+        fun likeCurrentVideo(): Boolean {
+            val svc = instance ?: return false
+            return svc.performLikeAction()
+        }
+
+        fun togglePlayPauseVideo(): Boolean {
+            val svc = instance ?: return false
+            return svc.performPlayPauseAction()
+        }
+
+        fun openCommentsPanel(): Boolean {
+            val svc = instance ?: return false
+            return svc.performOpenComments()
+        }
+
+        fun startAutoScroll(timerSeconds: Int = 0): Boolean {
+            val svc = instance ?: return false
+            svc.mainHandler.post {
+                svc.enableAutoScrollInternal(timerSeconds)
+            }
+            return true
+        }
+
+        fun stopAutoScroll(): Boolean {
+            val svc = instance ?: return false
+            svc.mainHandler.post {
+                svc.disableAutoScrollInternal()
+            }
+            return true
         }
 
         fun showUnlockOverlay() {
@@ -125,6 +220,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: Intent?): Boolean {
+        disableAutoScrollInternal()
         stopAutoSearchSession()
         overlayController?.hide()
         DynamicBarController.onAccessibilityServiceStopping()
@@ -133,6 +229,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        disableAutoScrollInternal()
         stopAutoSearchSession()
         overlayController?.hide()
         DynamicBarController.onAccessibilityServiceStopping()
@@ -143,6 +240,491 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun runAutoUnlockFromOverlay() {
         executeAutoUnlock(includeWakeDelay = false, fromOverlay = true, onFinished = null)
+    }
+
+    // ==================== VIDEO GESTURES & MEDIA CONTROL ====================
+
+    private fun dispatchVerticalSwipe(swipeUp: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val (w, h) = getRealScreenSize()
+        val x = (w * 0.48f).coerceIn(1f, (w - 1).toFloat())
+        val startY = if (swipeUp) h * 0.78f else h * 0.24f
+        val endY = if (swipeUp) h * 0.18f else h * 0.80f
+
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, mainHandler)
+    }
+
+    private fun performLikeAction(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val root = rootInActiveWindow
+        val activePkg = root?.packageName?.toString() ?: ""
+
+        // Jika di halaman video YouTube biasa (bukan Shorts), klik tombol Suka agar tidak malah lompat +10 detik
+        if (root != null && activePkg == "com.google.android.youtube") {
+            val (_, screenH) = getRealScreenSize()
+            val nodes = collectVisibleNodes(root, maxNodes = 220)
+            val isShorts = isYouTubeShortsScreen(nodes, screenH)
+            if (!isShorts) {
+                val likeBtn = findRegularLikeButton(nodes)
+                if (likeBtn != null) {
+                    return performClickOnNode(likeBtn)
+                }
+            }
+        }
+
+        // Di TikTok, IG Reels, dan YouTube Shorts: double-tap di tengah tidak pernah un-like
+        val (w, h) = getRealScreenSize()
+        val cx = (w * 0.48f).coerceIn(1f, (w - 1).toFloat())
+        val cy = (h * 0.48f).coerceIn(1f, (h - 1).toFloat())
+        return dispatchDoubleTap(cx, cy)
+    }
+
+    private fun dispatchDoubleTap(cx: Float, cy: Float): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val tap1Path = Path().apply { moveTo(cx, cy) }
+        val tap1Stroke = GestureDescription.StrokeDescription(tap1Path, 0L, 45L)
+        val tap1 = GestureDescription.Builder().addStroke(tap1Stroke).build()
+
+        return dispatchGesture(tap1, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                mainHandler.postDelayed({
+                    val tap2Path = Path().apply { moveTo(cx, cy) }
+                    val tap2Stroke = GestureDescription.StrokeDescription(tap2Path, 0L, 45L)
+                    val tap2 = GestureDescription.Builder().addStroke(tap2Stroke).build()
+                    dispatchGesture(tap2, null, mainHandler)
+                }, 85L)
+            }
+        }, mainHandler)
+    }
+
+    private fun performPlayPauseAction(): Boolean {
+        val root = rootInActiveWindow
+        val activePkg = root?.packageName?.toString() ?: ""
+
+        // Di Instagram Reels tap tengah biasanya mute/unmute, jadi kirim tombol media sistem dulu
+        if (activePkg == "com.instagram.android" || activePkg == "com.instagram.lite") {
+            return sendMediaPlayPauseKey()
+        }
+
+        // Di YouTube reguler coba klik tombol jeda/putar eksplisit dulu
+        if (root != null && activePkg == "com.google.android.youtube") {
+            val nodes = collectVisibleNodes(root, maxNodes = 200)
+            val toggleBtn = findPlayPauseButton(nodes)
+            if (toggleBtn != null && performClickOnNode(toggleBtn)) {
+                return true
+            }
+        }
+
+        // TikTok / YT Shorts: tap tunggal di tengah langsung jeda atau lanjut
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return sendMediaPlayPauseKey()
+        }
+        val (w, h) = getRealScreenSize()
+        val cx = (w * 0.48f).coerceIn(1f, (w - 1).toFloat())
+        val cy = (h * 0.48f).coerceIn(1f, (h - 1).toFloat())
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, mainHandler)
+    }
+
+    private fun sendMediaPlayPauseKey(): Boolean {
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal kirim tombol media play/pause: ${e.message}")
+            false
+        }
+    }
+
+    private fun performOpenComments(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val (screenW, screenH) = getRealScreenSize()
+        val nodes = collectVisibleNodes(root, maxNodes = 240)
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val rect = Rect()
+
+        for (node in nodes) {
+            if (node.isEditable) continue
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val txt = node.text?.toString()?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT)?.trim() ?: ""
+            val combined = "$desc $txt $id"
+
+            if (combined.contains("tulis") || combined.contains("tambah") ||
+                combined.contains("add comment") || combined.contains("kirim") ||
+                combined.contains("send")
+            ) {
+                continue
+            }
+
+            if (combined.contains("komentar") || combined.contains("comment") || combined.contains("komen")) {
+                var score = 50
+                if (rect.centerX() > screenW * 0.60f) score += 45
+                if (rect.centerY() > screenH * 0.30f && rect.centerY() < screenH * 0.90f) score += 25
+                if (node.isClickable || (node.parent?.isClickable == true)) score += 15
+                if (score > bestScore) {
+                    bestScore = score
+                    bestNode = node
+                }
+            }
+        }
+
+        return if (bestNode != null) performClickOnNode(bestNode) else false
+    }
+
+    // ==================== AUTO SCROLL ENGINE ====================
+
+    private fun enableAutoScrollInternal(timerSeconds: Int) {
+        autoScroll.enabled = true
+        autoScroll.fallbackTimerSec = timerSeconds.coerceIn(0, 180)
+        autoScroll.currentPkg = ""
+        autoScroll.lastSwipeAtMs = 0L
+        resetAutoScrollVideoTracking()
+        scheduleNextAutoScrollPoll(500L)
+        Log.d(TAG, "Auto Scroll AKTIF (timerSeconds=${autoScroll.fallbackTimerSec})")
+    }
+
+    private fun disableAutoScrollInternal() {
+        autoScroll.enabled = false
+        autoScrollRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoScrollRunnable = null
+        Log.d(TAG, "Auto Scroll DIMATIKAN")
+    }
+
+    private fun resetAutoScrollVideoTracking() {
+        val now = SystemClock.elapsedRealtime()
+        autoScroll.videoStartedAtMs = now
+        autoScroll.lastRatio = -1f
+        autoScroll.minRatioSeen = 2f
+        autoScroll.maxRatioSeen = -1f
+        autoScroll.ratioSawValidBar = false
+        autoScroll.lastTimerSec = -1
+        autoScroll.minTimerSecSeen = Int.MAX_VALUE
+        autoScroll.maxTimerSecSeen = -1
+        autoScroll.totalDurationSec = -1
+        autoScroll.noBarNoticeShown = false
+        autoScroll.endConfirmCount = 0
+        autoScroll.videoFingerprint = ""
+    }
+
+    private fun scheduleNextAutoScrollPoll(delayMs: Long) {
+        autoScrollRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (!autoScroll.enabled) return
+        autoScrollRunnable = Runnable {
+            autoScrollRunnable = null
+            pollAutoScrollStep()
+        }
+        mainHandler.postDelayed(autoScrollRunnable!!, delayMs)
+    }
+
+    private fun pollAutoScrollStep() {
+        if (!autoScroll.enabled) return
+
+        // Jangan tabrakan dengan Auto Search
+        if (activeSearch != null) {
+            scheduleNextAutoScrollPoll(650L)
+            return
+        }
+
+        val root = rootInActiveWindow
+        if (root == null) {
+            scheduleNextAutoScrollPoll(600L)
+            return
+        }
+
+        val activePkg = root.packageName?.toString() ?: ""
+        if (activePkg == packageName) {
+            scheduleNextAutoScrollPoll(650L)
+            return
+        }
+
+        // Jeda otomatis jika user pindah ke aplikasi selain TikTok / YouTube / Instagram
+        if (activePkg !in SUPPORTED_VIDEO_PACKAGES) {
+            if (autoScroll.currentPkg.isNotEmpty()) {
+                autoScroll.currentPkg = ""
+                resetAutoScrollVideoTracking()
+            }
+            scheduleNextAutoScrollPoll(700L)
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (activePkg != autoScroll.currentPkg) {
+            autoScroll.currentPkg = activePkg
+            resetAutoScrollVideoTracking()
+        }
+
+        if (now - autoScroll.lastSwipeAtMs < AUTO_SCROLL_COOLDOWN_MS) {
+            scheduleNextAutoScrollPoll(400L)
+            return
+        }
+
+        val (screenW, screenH) = getRealScreenSize()
+        val nodes = collectVisibleNodes(root, maxNodes = 260)
+
+        // Jeda otomatis jika user sedang mengetik di kotak komentar/pencarian
+        if (isUserTypingInApp(nodes, screenW, screenH)) {
+            autoScroll.videoStartedAtMs = now
+            scheduleNextAutoScrollPoll(650L)
+            return
+        }
+
+        // Di YouTube, khusus jalankan Auto Scroll di halaman Shorts (hindari scroll komentar video reguler)
+        if (activePkg == "com.google.android.youtube" && !isYouTubeShortsScreen(nodes, screenH)) {
+            autoScroll.videoStartedAtMs = now
+            scheduleNextAutoScrollPoll(700L)
+            return
+        }
+
+        // Deteksi apakah user sudah geser manual ke video lain (tanpa terpengaruh angka timer/like)
+        val fp = extractVideoFingerprint(nodes, screenH)
+        if (fp.isNotEmpty() && autoScroll.videoFingerprint.isNotEmpty() && fp != autoScroll.videoFingerprint) {
+            if (now - autoScroll.videoStartedAtMs > 1200L) {
+                resetAutoScrollVideoTracking()
+            }
+        }
+        if (fp.isNotEmpty()) {
+            autoScroll.videoFingerprint = fp
+        }
+
+        val elapsed = now - autoScroll.videoStartedAtMs
+
+        // MODE 1: Timer manual sesuai angka yang diucapkan user ("auto scroll 15 detik")
+        if (autoScroll.fallbackTimerSec > 0) {
+            if (elapsed >= autoScroll.fallbackTimerSec * 1000L) {
+                triggerAutoScrollNext(now, "Timer ${autoScroll.fallbackTimerSec}d → Lanjut")
+                scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+                return
+            }
+            scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+            return
+        }
+
+        // MODE 2: Pintar — tunggu video habis atau mulai mengulang (loop)
+        val ratio = findBottomVideoProgressRatio(nodes, screenW, screenH)
+        if (ratio != null) {
+            autoScroll.ratioSawValidBar = true
+            autoScroll.noBarNoticeShown = false
+            autoScroll.minRatioSeen = minOf(autoScroll.minRatioSeen, ratio)
+
+            val movedEnough = (maxOf(autoScroll.maxRatioSeen, ratio) - autoScroll.minRatioSeen) >= 0.14f
+            val reachedEnd = movedEnough && autoScroll.lastRatio >= 0.72f && ratio >= 0.96f && elapsed >= 2500L
+            val justLooped = movedEnough && autoScroll.maxRatioSeen >= 0.78f && ratio <= 0.22f && elapsed >= 2500L
+
+            if (justLooped || (reachedEnd && (ratio >= 0.985f || autoScroll.endConfirmCount >= 1))) {
+                Log.d(TAG, "Auto Scroll trigger (SeekBar) di $activePkg: ratio=$ratio, max=${autoScroll.maxRatioSeen}, min=${autoScroll.minRatioSeen}")
+                triggerAutoScrollNext(now, "Video habis → Lanjut")
+                scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+                return
+            }
+
+            if (reachedEnd) {
+                autoScroll.endConfirmCount++
+            } else {
+                autoScroll.endConfirmCount = 0
+            }
+
+            autoScroll.lastRatio = ratio
+            autoScroll.maxRatioSeen = maxOf(autoScroll.maxRatioSeen, ratio)
+            scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+            return
+        }
+
+        // Sinyal B: Teks durasi "0:14 / 0:15" jika tersedia
+        val timerInfo = findTimestampProgress(nodes)
+        if (timerInfo != null) {
+            val (curSec, totalSec) = timerInfo
+            autoScroll.totalDurationSec = totalSec
+            autoScroll.noBarNoticeShown = false
+            autoScroll.minTimerSecSeen = minOf(autoScroll.minTimerSecSeen, curSec)
+
+            val movedEnough = (maxOf(autoScroll.maxTimerSecSeen, curSec) - autoScroll.minTimerSecSeen) >= 2
+            val reachedEnd = movedEnough && totalSec >= 4 && curSec >= totalSec - 1 && elapsed >= 2500L
+            val justLooped = movedEnough && autoScroll.maxTimerSecSeen >= totalSec - 2 && curSec <= 1 && elapsed >= 2500L
+
+            if (reachedEnd || justLooped) {
+                Log.d(TAG, "Auto Scroll trigger (Timestamp) di $activePkg: $curSec/$totalSec")
+                triggerAutoScrollNext(now, "Video habis → Lanjut")
+                scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+                return
+            }
+
+            autoScroll.lastTimerSec = curSec
+            autoScroll.maxTimerSecSeen = maxOf(autoScroll.maxTimerSecSeen, curSec)
+            scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+            return
+        }
+
+        // Jika video ini menyembunyikan progress bar & durasi dari Aksesibilitas, beri tahu sekali secara sopan
+        if (elapsed >= 4500L && !autoScroll.ratioSawValidBar && autoScroll.totalDurationSec < 0 && !autoScroll.noBarNoticeShown) {
+            autoScroll.noBarNoticeShown = true
+            DynamicBarController.show(
+                this,
+                "Durasi disembunyikan app. Ucap: auto scroll 15 detik",
+                DynamicBarController.STATE_LISTENING
+            )
+            DynamicBarController.hideWithDelay(2600L)
+        }
+
+        scheduleNextAutoScrollPoll(AUTO_SCROLL_POLL_MS)
+    }
+
+    private fun triggerAutoScrollNext(now: Long, hudText: String) {
+        val ok = dispatchVerticalSwipe(swipeUp = true)
+        if (ok) {
+            autoScroll.lastSwipeAtMs = now
+            resetAutoScrollVideoTracking()
+            DynamicBarController.show(this, hudText, DynamicBarController.STATE_LISTENING)
+            DynamicBarController.hideWithDelay(1100L)
+        }
+    }
+
+    private fun findBottomVideoProgressRatio(
+        nodes: List<AccessibilityNodeInfo>,
+        screenW: Int,
+        screenH: Int
+    ): Float? {
+        var bestNodeRatio: Float? = null
+        var bestBottom = -1
+        val rect = Rect()
+
+        for (node in nodes) {
+            val range = node.rangeInfo ?: continue
+            val min = range.min
+            val max = range.max
+            val cur = range.current
+            if (min.isNaN() || max.isNaN() || cur.isNaN() || max <= min) continue
+
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            if (id.contains("volume") || id.contains("brightness") || id.contains("rating")) continue
+
+            node.getBoundsInScreen(rect)
+            if (rect.width() < screenW * 0.55f) continue
+            if (rect.height() <= 0 || rect.height() > screenH * 0.12f) continue
+            if (rect.centerY() < screenH * 0.72f || rect.centerY() > screenH * 0.995f) continue
+
+            val ratio = ((cur - min) / (max - min)).coerceIn(0f, 1f)
+            if (rect.bottom > bestBottom) {
+                bestBottom = rect.bottom
+                bestNodeRatio = ratio
+            }
+        }
+        return bestNodeRatio
+    }
+
+    private fun findTimestampProgress(nodes: List<AccessibilityNodeInfo>): Pair<Int, Int>? {
+        for (node in nodes) {
+            val raw = node.text?.toString() ?: node.contentDescription?.toString() ?: continue
+            if (raw.length > 26 || !raw.contains(":")) continue
+            val m = TIME_RATIO_REGEX.find(raw) ?: continue
+            val curMin = m.groupValues[1].toIntOrNull() ?: continue
+            val curSecPart = m.groupValues[2].toIntOrNull() ?: continue
+            val totMin = m.groupValues[3].toIntOrNull() ?: continue
+            val totSecPart = m.groupValues[4].toIntOrNull() ?: continue
+
+            val curTotal = curMin * 60 + curSecPart
+            val durTotal = totMin * 60 + totSecPart
+            if (durTotal >= 3 && curTotal <= durTotal) {
+                return Pair(curTotal, durTotal)
+            }
+        }
+        return null
+    }
+
+    private fun isYouTubeShortsScreen(nodes: List<AccessibilityNodeInfo>, screenH: Int): Boolean {
+        val rect = Rect()
+        for (node in nodes) {
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            if (id.contains("reel_player") || id.contains("reel_progress") ||
+                id.contains("reel_recycler") || id.contains("shorts_player")
+            ) {
+                return true
+            }
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
+            if (desc.contains("remix") && desc.contains("video")) {
+                return true
+            }
+            val range = node.rangeInfo
+            if (range != null) {
+                node.getBoundsInScreen(rect)
+                if (rect.centerY() > screenH * 0.78f && rect.height() <= screenH * 0.10f) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isUserTypingInApp(
+        nodes: List<AccessibilityNodeInfo>,
+        screenW: Int,
+        screenH: Int
+    ): Boolean {
+        val rect = Rect()
+        for (node in nodes) {
+            val cls = node.className?.toString() ?: ""
+            val isEdit = node.isEditable || cls.contains("EditText", ignoreCase = true)
+            if (!isEdit) continue
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            if (node.isFocused || (rect.width() > screenW * 0.45f && rect.top < screenH * 0.94f)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun findRegularLikeButton(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        for (node in nodes) {
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
+            if ((desc.contains("suka video ini") || desc.contains("like this video")) && !node.isSelected) {
+                return node
+            }
+        }
+        return null
+    }
+
+    private fun findPlayPauseButton(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        for (node in nodes) {
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
+            if (desc == "jeda video" || desc == "pause video" ||
+                desc == "putar video" || desc == "play video"
+            ) {
+                return node
+            }
+        }
+        return null
+    }
+
+    private fun extractVideoFingerprint(nodes: List<AccessibilityNodeInfo>, screenH: Int): String {
+        val rect = Rect()
+        var best = ""
+        for (node in nodes) {
+            val raw = node.text?.toString() ?: continue
+            if (raw.length < 6 || raw.length > 80 || raw.contains(":")) continue
+            node.getBoundsInScreen(rect)
+            if (rect.centerY() < screenH * 0.50f || rect.centerY() > screenH * 0.92f) continue
+            val letters = NON_LETTER_REGEX.replace(raw, "").lowercase(Locale.ROOT)
+            if (letters.length >= 6 && letters.length > best.length) {
+                best = letters.take(28)
+            }
+        }
+        return best
     }
 
     // ==================== AUTO SEARCH AUTOMATION ====================
@@ -200,7 +782,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         val nodes = collectVisibleNodes(root, maxNodes = 260)
 
         if (session.stage == STAGE_FIND_OR_TYPE) {
-            // 1. Jika kotak ketik (EditText) pencarian sudah terbuka, langsung ketik!
             val editNode = findBestSearchEditText(nodes, screenH)
             if (editNode != null) {
                 val editRect = Rect()
@@ -233,7 +814,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }
             }
 
-            // 2. Belum ada kolom ketik -> cari ikon kaca pembesar / tab Cari / bar pencarian palsu
             if (session.clicksDone < 3) {
                 val trigger = findBestSearchTrigger(
                     nodes = nodes,
@@ -262,7 +842,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
 
         if (session.stage == STAGE_SUBMIT) {
-            // 1. Cek tombol submit "Cari" / "Search" eksplisit di baris atas (misalnya di TikTok)
             val submitBtn = findTopSubmitButton(nodes, screenH, session.typedEditRect)
             if (submitBtn != null) {
                 val clicked = performClickOnNode(submitBtn)
@@ -275,7 +854,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }
             }
 
-            // 2. Kalau tidak ada tombol teks, kirim aksi Enter/Search keyboard (Android 11+)
             val editNode = findBestSearchEditText(nodes, screenH)
             val imeSubmitted = if (editNode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 editNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -357,7 +935,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
             if (node.isFocused) score += 20
 
-            // Hindari salah mengetik di kotak komentar, pesan, atau chat di bagian bawah
             if (combined.contains("komentar") || combined.contains("comment") ||
                 combined.contains("pesan") || combined.contains("message") ||
                 combined.contains("chat") || combined.contains("balas") ||
@@ -397,7 +974,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             node.getBoundsInScreen(rect)
             if (rect.width() <= 0 || rect.height() <= 0) continue
 
-            // Hindari mengeklik titik yang sama berulang kali
             if (lastClickRect != null &&
                 abs(rect.centerX() - lastClickRect.centerX()) < 36 &&
                 abs(rect.centerY() - lastClickRect.centerY()) < 36
