@@ -112,6 +112,8 @@ class JarvisService : Service(), RecognitionListener {
         private const val MEDIA_COOLDOWN_MS = 900L
         private const val MAX_PIPE_ERRORS = 8
 
+        const val ACTION_REFRESH_PERSONA = "com.jarvis.assistant.ACTION_REFRESH_PERSONA"
+
         private val CTRL_WORD_SS_REGEX = Regex("""\bss\b""")
         private val CTRL_WORD_DATA_REGEX = Regex("""\bdata\b""")
         private val CTRL_WORD_ON_REGEX = Regex("""\bon\b""")
@@ -121,6 +123,7 @@ class JarvisService : Service(), RecognitionListener {
 
     override fun onCreate() {
         super.onCreate()
+        AssistantPersona.syncActiveTheme(this)
         VoicePrintManager.installCrashLogger(this)
         if (!startForegroundJarvis()) return
 
@@ -136,12 +139,16 @@ class JarvisService : Service(), RecognitionListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        AssistantPersona.syncActiveTheme(this)
         if (!startForegroundJarvis()) return START_NOT_STICKY
 
         registerScreenStateReceiver()
         if (tts == null) {
             initTextToSpeech()
+        } else {
+            applyTtsVoiceSettings()
         }
+
         if (!isServiceInitialized) {
             isServiceInitialized = true
             mainHandler.post {
@@ -211,13 +218,16 @@ class JarvisService : Service(), RecognitionListener {
 
     private fun startForegroundJarvis(): Boolean {
         return try {
+            val displayName = AssistantPersona.getDisplayName(this)
+            val wakeHint = AssistantPersona.getWakeHint(this)
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
                     "Jarvis Background Assistant",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "Menjaga Jarvis tetap aktif mendengarkan panggilan suara"
+                    description = "Menjaga asisten tetap aktif mendengarkan panggilan suara"
                     setShowBadge(false)
                 }
                 val manager = getSystemService(NotificationManager::class.java)
@@ -235,8 +245,8 @@ class JarvisService : Service(), RecognitionListener {
                 else -> ""
             }
             val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("Jarvis Aktif$modeTag")
-                .setContentText("Siap mendengarkan: 'Jarvis bangun' / 'Halo Jarvis'")
+                .setContentTitle("$displayName Aktif$modeTag")
+                .setContentText("Siap mendengarkan: $wakeHint")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
@@ -529,6 +539,14 @@ class JarvisService : Service(), RecognitionListener {
             VoicePrintManager.loadOwnerProfile(this) != null
     }
 
+    private fun applyTtsVoiceSettings() {
+        try {
+            tts?.setPitch(AssistantPersona.getTtsPitch(this))
+            tts?.setSpeechRate(AssistantPersona.getTtsSpeechRate(this))
+        } catch (_: Exception) {
+        }
+    }
+
     private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -536,7 +554,7 @@ class JarvisService : Service(), RecognitionListener {
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.language = Locale.getDefault()
                 }
-                tts?.setSpeechRate(1.05f)
+                applyTtsVoiceSettings()
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isSpeaking = true
@@ -712,9 +730,14 @@ class JarvisService : Service(), RecognitionListener {
     }
 
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
-        val text = rawText.lowercase(Locale("id", "ID")).trim()
-        if (text.isEmpty() || isSpeaking) return
-        Log.d(TAG, "Terdeteksi (final=$isFinal): $text")
+        val rawTrimmed = rawText.trim()
+        if (rawTrimmed.isEmpty() || isSpeaking) return
+
+        // Normalisasi satu pintu berdasarkan persona aktif (Jarvis / Friday)
+        val norm = AssistantPersona.normalizeForActiveMode(this, rawTrimmed)
+        val text = norm.lower
+        val honor = AssistantPersona.getHonorific(this)
+        Log.d(TAG, "Terdeteksi [${AssistantPersona.activeMode.id}] (final=$isFinal, wake=${norm.hasWakeWord}): $rawTrimmed")
 
         val now = SystemClock.elapsedRealtime()
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
@@ -724,12 +747,12 @@ class JarvisService : Service(), RecognitionListener {
 
         // ========== GERBANG MODE WASPADA (GHOST MODE) ==========
         if (GuardModeManager.isEnabled(this)) {
-            handleGuardModeSpokenText(rawText, text, isFinal, now, isScreenOff, isScreenLockedOrOff)
+            handleGuardModeSpokenText(norm.raw, text, norm.hasWakeWord, isFinal, now, isScreenOff, isScreenLockedOrOff)
             return
         }
 
         // 0-GUARD. Aktifkan Mode Waspada / Buka Pengaturan Mode Waspada langsung
-        if (isFinal && text.contains("jarvis") && GuardModeManager.isOpenGuardSetupCommand(text)) {
+        if (isFinal && norm.hasWakeWord && GuardModeManager.isOpenGuardSetupCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -737,7 +760,7 @@ class JarvisService : Service(), RecognitionListener {
             openGuardSetupScreen()
             return
         }
-        if (isFinal && text.contains("jarvis") && GuardModeManager.isActivateGuardCommand(text)) {
+        if (isFinal && norm.hasWakeWord && GuardModeManager.isActivateGuardCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -747,7 +770,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0. Perintah Auto Unlock langsung
-        if (isFinal && text.contains("jarvis") && isUnlockCommand(text)) {
+        if (isFinal && norm.hasWakeWord && isUnlockCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -758,8 +781,8 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 0-LOC. Perintah Kirim Lokasi Cepat (sebelum WhatsAppChatManager)
-        if (isFinal && text.contains("jarvis")) {
+        // 0-LOC. Perintah Kirim Lokasi Cepat
+        if (isFinal && norm.hasWakeWord) {
             val locReq = LocationShareManager.parseCommand(text)
             if (locReq != null) {
                 if (!verifyCurrentVoice(isPartial = false)) return
@@ -774,7 +797,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0-MSG. Cek Pesan Masuk WhatsApp
-        if (isFinal && text.contains("jarvis") && NotificationReplyManager.isCheckMessagesCommand(text)) {
+        if (isFinal && norm.hasWakeWord && NotificationReplyManager.isCheckMessagesCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -785,8 +808,8 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0-REPLY. Balas langsung pesan masuk tanpa buka WA
-        if (isFinal && text.contains("jarvis")) {
-            val replyReq = NotificationReplyManager.parseDirectReplyCommand(rawText)
+        if (isFinal && norm.hasWakeWord) {
+            val replyReq = NotificationReplyManager.parseDirectReplyCommand(norm.raw)
             if (replyReq != null) {
                 if (!verifyCurrentVoice(isPartial = false)) return
                 lastWakeTriggerTime = now
@@ -799,7 +822,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0*. Perintah Auto Search langsung
-        if (isFinal && text.contains("jarvis")) {
+        if (isFinal && norm.hasWakeWord) {
             val searchReq = AutoSearchManager.parseCommand(this, text)
             if (searchReq != null) {
                 if (!verifyCurrentVoice(isPartial = false)) return
@@ -814,8 +837,8 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0**. Perintah Kirim Chat WhatsApp otomatis
-        if (isFinal && text.contains("jarvis")) {
-            val chatRes = WhatsAppChatManager.parseCommand(this, rawText)
+        if (isFinal && norm.hasWakeWord) {
+            val chatRes = WhatsAppChatManager.parseCommand(this, norm.raw)
             if (chatRes != null) {
                 if (!verifyCurrentVoice(isPartial = false)) return
                 lastWakeTriggerTime = now
@@ -828,7 +851,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0***. Perintah Telepon / Video Call WhatsApp otomatis
-        if (isFinal && text.contains("jarvis")) {
+        if (isFinal && norm.hasWakeWord) {
             val callReq = WhatsAppCallManager.parseCommand(text)
             if (callReq != null) {
                 if (!verifyCurrentVoice(isPartial = false)) return
@@ -843,7 +866,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0****. Perintah Kontrol Video & Auto Scroll
-        if (isFinal && text.contains("jarvis")) {
+        if (isFinal && norm.hasWakeWord) {
             val mediaCmd = MediaControlManager.parseCommand(text)
             if (mediaCmd != null) {
                 if (now - lastMediaTriggerTime < MEDIA_COOLDOWN_MS) return
@@ -859,7 +882,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0*****. Perintah Control Panel
-        if (isFinal && text.contains("jarvis") && isControlPanelCommand(text)) {
+        if (isFinal && norm.hasWakeWord && isControlPanelCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -871,7 +894,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0A. Perintah cek baterai langsung
-        if (isFinal && text.contains("jarvis") && isBatteryCommand(text)) {
+        if (isFinal && norm.hasWakeWord && isBatteryCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -883,7 +906,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0B. Perintah cek hari & tanggal langsung
-        if (isFinal && text.contains("jarvis") && isDateCommand(text)) {
+        if (isFinal && norm.hasWakeWord && isDateCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -895,7 +918,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0C. Perintah senter langsung
-        if (isFinal && text.contains("jarvis") &&
+        if (isFinal && norm.hasWakeWord &&
             (text.contains("hidupkan senter") || text.contains("nyalakan senter") || text.contains("buka senter"))
         ) {
             if (!verifyCurrentVoice(isPartial = false)) return
@@ -920,7 +943,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0D. Perintah keluar aplikasi
-        if (isFinal && text.contains("jarvis") &&
+        if (isFinal && norm.hasWakeWord &&
             (text.contains("keluar aplikasi") ||
                 text.contains("keluar dari aplikasi") ||
                 text.contains("tutup aplikasi") ||
@@ -937,7 +960,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0E. Perintah kunci HP
-        if (isFinal && text.contains("jarvis") &&
+        if (isFinal && norm.hasWakeWord &&
             (text.contains("matikan hp") || text.contains("kunci hp") || text.contains("kunci layar"))
         ) {
             if (!verifyCurrentVoice(isPartial = false)) return
@@ -951,7 +974,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         // 0F. Pertanyaan jam langsung
-        if (isFinal && text.contains("jarvis") && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
+        if (isFinal && norm.hasWakeWord && (text.contains("jam berapa") || text.contains("pukul berapa"))) {
             if (!verifyCurrentVoice(isPartial = false)) return
             lastWakeTriggerTime = now
             cancelCommandTimeout()
@@ -962,8 +985,8 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // 1. Wake-Word saat layar mati / terkunci: "jarvis bangun"
-        if (text.contains("jarvis bangun") || text.contains("bangun jarvis")) {
+        // 1. Wake-Word saat layar mati / terkunci: "jarvis bangun" / "friday bangun"
+        if (norm.hasWakeWord && (text.contains("jarvis bangun") || text.contains("bangun jarvis"))) {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             if (!verifyCurrentVoice(isPartial = !isFinal)) return
             lastWakeTriggerTime = now
@@ -973,17 +996,19 @@ class JarvisService : Service(), RecognitionListener {
             wakeUpDeviceScreen(unlock = false)
             val extraCommand = extractCommandAfterWakeWord(text, listOf("jarvis bangun", "bangun jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
-                speak("Siap tuan.", enterCommandModeAfter = false) {
+                speak("Siap ${honor.lowercase(Locale("id", "ID"))}.", enterCommandModeAfter = false) {
                     executeVoiceCommand(extraCommand)
                 }
             } else {
-                speak("Siap tuan.", enterCommandModeAfter = true)
+                speak("Siap ${honor.lowercase(Locale("id", "ID"))}.", enterCommandModeAfter = true)
             }
             return
         }
 
-        // 2. Wake-Word saat layar menyala: "halo jarvis"
-        if (text.contains("halo jarvis") || text.contains("hallo jarvis") || text.contains("hai jarvis")) {
+        // 2. Wake-Word saat layar menyala: "halo jarvis" / "halo friday"
+        if (norm.hasWakeWord &&
+            (text.contains("halo jarvis") || text.contains("hallo jarvis") || text.contains("hai jarvis"))
+        ) {
             if (now - lastWakeTriggerTime < WAKE_COOLDOWN_MS) return
             if (!verifyCurrentVoice(isPartial = !isFinal)) return
             lastWakeTriggerTime = now
@@ -995,32 +1020,32 @@ class JarvisService : Service(), RecognitionListener {
             }
             val extraCommand = extractCommandAfterWakeWord(text, listOf("halo jarvis", "hallo jarvis", "hai jarvis"))
             if (extraCommand.isNotEmpty() && isFinal) {
-                speak("Iya tuan.", enterCommandModeAfter = false) {
+                speak("Iya ${honor.lowercase(Locale("id", "ID"))}.", enterCommandModeAfter = false) {
                     executeVoiceCommand(extraCommand)
                 }
             } else {
-                speak("Iya tuan.", enterCommandModeAfter = true)
+                speak("Iya ${honor.lowercase(Locale("id", "ID"))}.", enterCommandModeAfter = true)
             }
             return
         }
 
-        // 3. Tampilkan ucapan live & eksekusi perintah setelah Jarvis menjawab
+        // 3. Tampilkan ucapan live & eksekusi perintah setelah asisten menjawab
         if (isListeningCommand) {
             if (now - lastWakeTriggerTime < 900L) return
             if (!isFinal) {
-                if (rawText.trim().length >= 2) {
-                    DynamicBarController.updateSubtitle(rawText.trim())
+                if (rawTrimmed.length >= 2) {
+                    DynamicBarController.updateSubtitle(rawTrimmed)
                 }
                 return
             }
             if (!verifyCurrentVoice(isPartial = false)) return
             cancelCommandTimeout()
             isListeningCommand = false
-            executeVoiceCommand(rawText.trim())
+            executeVoiceCommand(norm.raw.trim())
         }
     }
 
-    // ==================== FITUR BARU: KIRIM LOKASI CEPAT ====================
+    // ==================== FITUR: KIRIM LOKASI CEPAT ====================
 
     private fun performLocationShare(req: LocationShareManager.ShareRequest, isScreenLockedOrOff: Boolean) {
         if (isScreenLockedOrOff) {
@@ -1029,13 +1054,13 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
         if (!LocationShareManager.hasLocationPermission(this)) {
-            speak("Izin lokasi belum aktif, Tuan. Aktifkan lewat menu izin di aplikasi Jarvis.", enterCommandModeAfter = false)
+            speak("Izin lokasi belum aktif, Tuan. Aktifkan lewat menu izin di aplikasi.", enterCommandModeAfter = false)
             return
         }
 
         when (val resolved = LocationShareManager.resolveTarget(this, req)) {
             is LocationShareManager.ResolveResult.NoContactsPermission -> {
-                speak("Izin kontak belum aktif, Tuan. Aktifkan lewat menu izin di aplikasi Jarvis.", enterCommandModeAfter = false)
+                speak("Izin kontak belum aktif, Tuan. Aktifkan lewat menu izin di aplikasi.", enterCommandModeAfter = false)
             }
             is LocationShareManager.ResolveResult.NotFound -> {
                 speak("Maaf tuan, kontak ${resolved.query} tidak ditemukan.", enterCommandModeAfter = false)
@@ -1058,12 +1083,12 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
-    // ==================== FITUR BARU: BACA & BALAS PESAN WA ====================
+    // ==================== FITUR: BACA & BALAS PESAN WA ====================
 
     private fun readIncomingMessages() {
         if (!NotificationReplyManager.isAccessGranted(this)) {
             speak(
-                "Akses notifikasi belum aktif, Tuan. Aktifkan di menu izin aplikasi Jarvis.",
+                "Akses notifikasi belum aktif, Tuan. Aktifkan di menu izin aplikasi.",
                 enterCommandModeAfter = false
             )
             return
@@ -1167,6 +1192,7 @@ class JarvisService : Service(), RecognitionListener {
     private fun handleGuardModeSpokenText(
         rawText: String,
         lowerText: String,
+        hasWakeWord: Boolean,
         isFinal: Boolean,
         now: Long,
         isScreenOff: Boolean,
@@ -1176,7 +1202,6 @@ class JarvisService : Service(), RecognitionListener {
         val authMode = GuardModeManager.getAuthMode(this)
         val secretCode = GuardModeManager.getSecretCode(this)
 
-        // Jalur lanjutan: pemilik baru saja lolos verifikasi dan Jarvis menunggu perintah berikutnya
         if (isListeningCommand && now <= guardAuthenticatedUntilMs) {
             if (now - lastWakeTriggerTime < 750L) return
             if (!isFinal) {
@@ -1203,7 +1228,6 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // Saat belum terverifikasi, abaikan hasil sementara
         if (!isFinal) return
 
         val passed = when (authMode) {
@@ -1220,7 +1244,7 @@ class JarvisService : Service(), RecognitionListener {
                 }
             }
             GuardModeManager.AuthMode.VOICE_ONLY -> {
-                if (!lowerText.contains("jarvis")) return
+                if (!hasWakeWord) return
                 verifyVoiceWithThreshold(isPartial = false, thresholdOverride = guardThreshold)
             }
         }
@@ -1291,7 +1315,7 @@ class JarvisService : Service(), RecognitionListener {
     ) {
         when (result) {
             is WhatsAppChatManager.ParseResult.NoContactsPermission -> {
-                speak("Izin kontak belum aktif, Tuan. Tekan tombol 1 di aplikasi Jarvis.", enterCommandModeAfter = false)
+                speak("Izin kontak belum aktif, Tuan. Aktifkan lewat menu izin aplikasi.", enterCommandModeAfter = false)
             }
             is WhatsAppChatManager.ParseResult.ContactNotFound -> {
                 speak("Maaf tuan, kontak ${result.query} tidak ditemukan.", enterCommandModeAfter = false)
@@ -1478,7 +1502,7 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         if (JarvisAccessibilityService.instance == null) {
-            speak("Aksesibilitas Jarvis belum aktif, Tuan", enterCommandModeAfter = false)
+            speak("Aksesibilitas belum aktif, Tuan", enterCommandModeAfter = false)
             return
         }
 
@@ -1565,7 +1589,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
         if (JarvisAccessibilityService.instance == null) {
-            speak("Aksesibilitas Jarvis belum aktif, Tuan", enterCommandModeAfter = false)
+            speak("Aksesibilitas belum aktif, Tuan", enterCommandModeAfter = false)
             return
         }
 
@@ -1815,14 +1839,12 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        // Kirim Lokasi Cepat
         val locReq = LocationShareManager.parseCommand(command)
         if (locReq != null) {
             performLocationShare(locReq, isScreenLockedOrOff)
             return
         }
 
-        // Baca / Balas Pesan Masuk WhatsApp
         if (NotificationReplyManager.isCheckMessagesCommand(command)) {
             readIncomingMessages()
             return
