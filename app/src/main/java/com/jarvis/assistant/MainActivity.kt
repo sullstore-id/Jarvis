@@ -13,39 +13,59 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.app.ActivityCompat
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE) }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var heroBanner: JarvisHudUi.HeroBannerView
     private lateinit var dotsView: JarvisHudUi.DotsIndicatorView
 
     private lateinit var serviceCard: JarvisHudUi.HudCardRefs
+    private lateinit var dynamicBarCard: JarvisHudUi.HudCardRefs
     private lateinit var guardCard: JarvisHudUi.HudCardRefs
     private lateinit var voiceLockCard: JarvisHudUi.HudCardRefs
     private lateinit var autoUnlockCard: JarvisHudUi.HudCardRefs
     private lateinit var waCallCard: JarvisHudUi.HudCardRefs
     private lateinit var permissionCard: JarvisHudUi.HudCardRefs
 
-    companion object {
-        private const val REQ_RUNTIME_PERMS = 1001
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true || hasMicPermission()
+        if (micGranted) {
+            checkSpecialPermissions()
+        } else {
+            Toast.makeText(
+                this,
+                "Izin Mikrofon wajib diaktifkan agar Jarvis bisa mendengar!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        updateStatusText()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        supportActionBar?.hide()
+        VoicePrintManager.installCrashLogger(this)
 
         @Suppress("DEPRECATION")
         window.statusBarColor = Color.rgb(2, 10, 20)
@@ -56,13 +76,12 @@ class MainActivity : Activity() {
 
         val outerCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
 
-        // Safe padding supaya tidak nabrak status bar / gesture bar
         ViewCompat.setOnApplyWindowInsetsListener(outerCol) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
@@ -147,7 +166,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
             onSlideChanged = { idx -> dotsView.setSelected(idx) }
-            onMiniBarClicked = { previewDynamicBar() }
+            onMiniBarClicked = { runDynamicBarPreview() }
         }
         content.addView(heroBanner)
 
@@ -162,12 +181,12 @@ class MainActivity : Activity() {
         }
         content.addView(dotsView)
 
-        // Kartu 1 (Utama / Featured): Sistem Utama Jarvis & Dynamic Bar
+        // Kartu 1 (Featured): Start / Stop Service Jarvis
         serviceCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.ARC,
-            title = "Jarvis & Dynamic Bar",
-            subtitle = "Menyalakan asisten suara, kontrol otomatis, & bar animasi.",
+            title = "Jarvis Assistant",
+            subtitle = "Menyalakan asisten suara di background.",
             isFeatured = true,
             withToggle = true
         )
@@ -181,7 +200,23 @@ class MainActivity : Activity() {
         }
         content.addView(serviceCard.root)
 
-        // Kartu 2: Mode Waspada & Perisai Sandi
+        // Kartu 2: Saklar Dynamic Bar asli (memanggil setEnabled + preview)
+        dynamicBarCard = JarvisHudUi.createHudCard(
+            context = this,
+            icon = JarvisHudUi.HudIcon.ARC,
+            title = "Dynamic Bar",
+            subtitle = "Tap kartu untuk tes animasi • Geser saklar untuk aktifkan",
+            withToggle = true
+        )
+        dynamicBarCard.toggleView?.onUserToggle = { isChecked ->
+            applyDynamicBarToggle(isChecked)
+        }
+        dynamicBarCard.root.setOnClickListener {
+            runDynamicBarPreview()
+        }
+        content.addView(dynamicBarCard.root)
+
+        // Kartu 3: Mode Waspada & Perisai Sandi
         guardCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.SHIELD,
@@ -191,22 +226,21 @@ class MainActivity : Activity() {
         )
         guardCard.toggleView?.onUserToggle = { isOn ->
             GuardModeManager.setEnabled(this, isOn)
+            GuardShieldController.syncMonitoring(this)
             if (isOn) {
-                GuardShieldController.syncMonitoring(this)
                 Toast.makeText(this, "Mode Waspada aktif!", Toast.LENGTH_SHORT).show()
             } else {
-                GuardShieldController.syncMonitoring(this)
                 GuardShieldController.hideShieldImmediate()
                 Toast.makeText(this, "Mode Waspada dimatikan.", Toast.LENGTH_SHORT).show()
             }
-            refreshAllStatus()
+            updateStatusText()
         }
         guardCard.root.setOnClickListener {
             openActivitySafe(GuardShieldSetupActivity::class.java)
         }
         content.addView(guardCard.root)
 
-        // Kartu 3: Voice Lock Pemilik
+        // Kartu 4: Voice Lock Pemilik
         voiceLockCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.VOICE,
@@ -218,7 +252,7 @@ class MainActivity : Activity() {
         }
         content.addView(voiceLockCard.root)
 
-        // Kartu 4: Auto Unlock Layar
+        // Kartu 5: Auto Unlock Layar
         autoUnlockCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.UNLOCK,
@@ -230,7 +264,7 @@ class MainActivity : Activity() {
         }
         content.addView(autoUnlockCard.root)
 
-        // Kartu 5: Auto Clicker Telepon & VC WhatsApp
+        // Kartu 6: Auto Clicker Telepon & VC WhatsApp
         waCallCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.PHONE,
@@ -242,12 +276,12 @@ class MainActivity : Activity() {
         }
         content.addView(waCallCard.root)
 
-        // Kartu 6: Izin Sistem & Diagnostik
+        // Kartu 7: Izin Sistem & Diagnostik Lengkap
         permissionCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.PERMISSIONS,
-            title = "Izin & Akses Sistem",
-            subtitle = "Cek mikrofon, kontak, overlay, & aksesibilitas",
+            title = "Izin & Status Sistem",
+            subtitle = "Cek izin, aksesibilitas, & log diagnostik",
             badgeLabel = "CEK ›"
         )
         permissionCard.root.setOnClickListener {
@@ -264,64 +298,209 @@ class MainActivity : Activity() {
 
         root.addView(outerCol)
         setContentView(root)
+
+        updateStatusText()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshAllStatus()
+        if (VoicePrintManager.isRestartPending(this) &&
+            prefs.getBoolean("jarvis_enabled", false) &&
+            hasMicPermission() &&
+            Settings.canDrawOverlays(this)
+        ) {
+            VoicePrintManager.setRestartPending(this, false)
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed && prefs.getBoolean("jarvis_enabled", false)) {
+                    startJarvisServiceSafe(showToast = false)
+                    updateStatusText()
+                }
+            }, 400L)
+        }
+        updateStatusText()
     }
 
-    private fun refreshAllStatus() {
-        val micOk = hasPermission(Manifest.permission.RECORD_AUDIO)
-        val running = isJarvisServiceRunning() || (prefs.getBoolean("jarvis_enabled", false) && micOk)
-        val guardOn = GuardModeManager.isEnabled(this)
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
 
-        serviceCard.toggleView?.setChecked(running, animate = false)
-        serviceCard.subtitleView.text = if (running) {
-            "Aktif mendengarkan 'Jarvis bangun' / 'Halo Jarvis'."
+    // ==================== KONTROL SERVICE & DYNAMIC BAR ====================
+
+    private fun toggleJarvisService(wantOn: Boolean) {
+        if (wantOn) {
+            if (!hasMicPermission()) {
+                serviceCard.toggleView?.setChecked(false, animate = true)
+                Toast.makeText(
+                    this,
+                    "Klik izin dulu untuk mengizinkan Mikrofon!",
+                    Toast.LENGTH_SHORT
+                ).show()
+                requestAllRequiredPermissions()
+                return
+            }
+            if (!Settings.canDrawOverlays(this)) {
+                serviceCard.toggleView?.setChecked(false, animate = true)
+                Toast.makeText(
+                    this,
+                    "Aktifkan izin 'Tampil di atas aplikasi lain' untuk Jarvis!",
+                    Toast.LENGTH_LONG
+                ).show()
+                openOverlaySettings()
+                return
+            }
+
+            VoicePrintManager.clearLastCrash(this)
+            VoicePrintManager.setRestartPending(this, false)
+            prefs.edit().putBoolean("jarvis_enabled", true).apply()
+
+            startJarvisServiceSafe(showToast = true)
         } else {
-            "Nonaktif. Geser saklar untuk menghidupkan layanan Jarvis."
+            VoicePrintManager.setRestartPending(this, false)
+            prefs.edit().putBoolean("jarvis_enabled", false).apply()
+            DynamicBarController.hideImmediate()
+            try {
+                stopService(Intent(this, JarvisService::class.java))
+            } catch (_: Exception) {
+            }
+            Toast.makeText(this, "Jarvis dimatikan.", Toast.LENGTH_SHORT).show()
+        }
+        updateStatusText()
+    }
+
+    private fun startJarvisServiceSafe(showToast: Boolean) {
+        try {
+            val serviceIntent = Intent(this, JarvisService::class.java)
+            ContextCompat.startForegroundService(this, serviceIntent)
+            if (showToast) {
+                Toast.makeText(this, "Jarvis aktif di background!", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            val msg = "Start gagal: ${e.javaClass.simpleName}: ${e.message}"
+            VoicePrintManager.saveLastCrash(this, msg)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun applyDynamicBarToggle(isChecked: Boolean) {
+        if (isChecked &&
+            JarvisAccessibilityService.instance == null &&
+            !Settings.canDrawOverlays(this)
+        ) {
+            Toast.makeText(
+                this,
+                "Aktifkan izin Overlay atau Aksesibilitas dulu!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        DynamicBarController.setEnabled(this, isChecked)
+        if (isChecked) {
+            runDynamicBarPreview()
+        } else {
+            DynamicBarController.hideImmediate()
+        }
+        updateStatusText()
+    }
+
+    private fun runDynamicBarPreview() {
+        if (JarvisAccessibilityService.instance == null && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Aktifkan izin Overlay atau Aksesibilitas dulu!",
+                Toast.LENGTH_LONG
+            ).show()
+            openOverlaySettings()
+            return
+        }
+        try {
+            DynamicBarController.preview(this)
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "Error Dynamic Bar: ${e.javaClass.simpleName}: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    // ==================== STATUS & DIAGNOSTIK ====================
+
+    private fun updateStatusText() {
+        val micOk = hasMicPermission()
+        val overlayOk = Settings.canDrawOverlays(this)
+        val accessOk = JarvisAccessibilityService.instance != null
+        val enabled = prefs.getBoolean("jarvis_enabled", false)
+        val runningNow = isJarvisServiceRunning()
+
+        serviceCard.toggleView?.setChecked(enabled && (runningNow || micOk), animate = false)
+        serviceCard.subtitleView.text = when {
+            enabled && runningNow -> "Aktif mendengarkan 'Jarvis bangun' / 'Halo Jarvis'."
+            enabled -> "Status aktif tersimpan, tapi service belum terdeteksi jalan."
+            else -> "Nonaktif. Geser saklar untuk menghidupkan Jarvis."
         }
 
-        guardCard.toggleView?.setChecked(guardOn, animate = false)
+        val dbEnabled = DynamicBarController.isEnabled(this)
+        dynamicBarCard.toggleView?.setChecked(dbEnabled, animate = false)
+        dynamicBarCard.subtitleView.text = if (dbEnabled) {
+            "AKTIF • Tap kartu untuk tes animasi Dynamic Bar"
+        } else {
+            "Nonaktif • Geser saklar ke ON agar bar muncul!"
+        }
+
+        val guardOn = GuardModeManager.isEnabled(this)
         val shieldStatus = if (GuardModeManager.isShieldEnabled(this)) "Blur ON" else "Blur OFF"
+        guardCard.toggleView?.setChecked(guardOn, animate = false)
         guardCard.subtitleView.text = if (guardOn) {
             "AKTIF ($shieldStatus) • Tap kartu untuk atur kotak"
         } else {
             "Nonaktif • Tap kartu untuk atur kode & perisai"
         }
 
-        val voiceEnabled = VoicePrintManager.isEnabled(this)
-        val hasProfile = VoicePrintManager.loadOwnerProfile(this) != null
-        voiceLockCard.subtitleView.text = when {
-            voiceEnabled && hasProfile -> "Aktif • Batas cocok ${VoicePrintManager.getThreshold(this)}%"
-            hasProfile -> "Profil tersimpan • Saklar sedang mati"
-            else -> "Belum ada profil suara pemilik"
+        val vlEnabled = VoicePrintManager.isEnabled(this)
+        val vlHasProfile = VoicePrintManager.loadOwnerProfile(this) != null
+        val vlPipe = VoicePrintManager.getPipeStatus(this)
+        val vlThreshold = VoicePrintManager.getThreshold(this)
+        val vlStatusText = when {
+            !vlHasProfile -> "Belum Rekam"
+            !vlEnabled -> "Nonaktif"
+            vlPipe == "active" -> "AKTIF ($vlThreshold%) - Pipe"
+            vlPipe == "fallback_google" -> "TERBLOKIR (Google tolak Pipe)"
+            vlPipe == "unsupported_sdk" -> "Butuh Android 13+"
+            vlPipe == "mic_error" -> "Error Mic"
+            else -> "AKTIF ($vlThreshold%) - Siap"
         }
+        voiceLockCard.subtitleView.text = vlStatusText
 
-        val unlockCfg = UnlockConfigManager.loadConfig(this)
-        autoUnlockCard.subtitleView.text = when {
-            unlockCfg.enabled && UnlockConfigManager.hasValidSequence(unlockCfg) -> "Siap digunakan dengan perintah suara"
-            unlockCfg.enabled -> "Aktif • Titik buka kunci belum lengkap"
-            else -> "Belum diaktifkan • Tap untuk atur titik"
+        val auCfg = UnlockConfigManager.loadConfig(this)
+        val auStatusText = if (auCfg.enabled) {
+            "AKTIF (${auCfg.taps.size} ketuk, ${UnlockConfigManager.speedLabel(auCfg)})"
+        } else {
+            "Nonaktif"
         }
+        autoUnlockCard.subtitleView.text = auStatusText
+
+        val waCfg = WaCallConfigManager.loadConfig(this)
+        val waCallStatusText = when {
+            !waCfg.enabled -> "Nonaktif"
+            waCfg.hasVoicePoint() && waCfg.hasVideoPoint() -> "AKTIF (TEL & VC)"
+            waCfg.hasVoicePoint() -> "AKTIF (TEL saja)"
+            waCfg.hasVideoPoint() -> "AKTIF (VC saja)"
+            else -> "AKTIF (Titik belum diatur)"
+        }
+        waCallCard.subtitleView.text = waCallStatusText
 
         val permItems = buildPermissionItems()
         val grantedCount = permItems.count { it.granted }
         permissionCard.actionBadge?.text = "$grantedCount/${permItems.size} ›"
         permissionCard.subtitleView.text = if (grantedCount == permItems.size) {
-            "Semua izin lengkap • Tap untuk tes Dynamic Bar"
+            "Semua izin lengkap • Tap untuk lihat log diagnostik"
         } else {
-            "${permItems.size - grantedCount} izin perlu diaktifkan • Tap untuk lengkapi"
+            "${permItems.size - grantedCount} izin perlu diaktifkan • Tap untuk cek"
         }
 
-        val a11yTxt = if (JarvisAccessibilityService.instance != null) "ON" else "OFF"
-        val overlayTxt = if (canDrawOverlay()) "ON" else "OFF"
-        val micTxt = if (micOk) "ON" else "OFF"
-
         val statusLine = when {
-            running && guardOn -> "ONLINE • MODE WASPADA AKTIF"
-            running -> "ONLINE • STANDBY"
+            enabled && guardOn -> "ONLINE • MODE WASPADA AKTIF"
+            enabled -> "ONLINE • ${if (dbEnabled) "BAR ON" else "BAR OFF"}"
             else -> "SYSTEM OFFLINE"
         }
 
@@ -333,7 +512,7 @@ class MainActivity : Activity() {
             ),
             JarvisHudUi.HeroSlideData(
                 title = "STATUS SISTEM",
-                subtitle = "Aksesibilitas: $a11yTxt • Overlay: $overlayTxt • Mic: $micTxt",
+                subtitle = "Akses: ${if (accessOk) "ON" else "OFF"} • Overlay: ${if (overlayOk) "ON" else "OFF"} • Bar: ${if (dbEnabled) "ON" else "OFF"}",
                 statusLine = "$grantedCount/${permItems.size} IZIN TERPENUHI"
             ),
             JarvisHudUi.HeroSlideData(
@@ -342,60 +521,77 @@ class MainActivity : Activity() {
                 statusLine = if (guardOn) "PERISAI SIAP • $shieldStatus" else "NONAKTIF"
             ),
             JarvisHudUi.HeroSlideData(
-                title = "PERINTAH CEPAT",
-                subtitle = "\"Kirim WA...\" • \"Buka kunci\" • \"Matikan HP\"",
-                statusLine = JarvisHudUi.CREATOR_WATERMARK
+                title = "VOICE & UNLOCK",
+                subtitle = "VL: $vlStatusText",
+                statusLine = "Unlock: $auStatusText"
             )
         )
-        heroBanner.updateState(running, guardOn, slides)
+        heroBanner.updateState(enabled, guardOn, slides)
     }
 
-    private fun toggleJarvisService(wantOn: Boolean) {
-        if (wantOn) {
-            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                serviceCard.toggleView?.setChecked(false, animate = true)
-                Toast.makeText(this, "Izinkan Mikrofon dulu ya bre.", Toast.LENGTH_LONG).show()
-                requestRuntimePermissions()
-                return
-            }
-            prefs.edit().putBoolean("jarvis_enabled", true).apply()
-            try {
-                val svcIntent = Intent(this, JarvisService::class.java)
-                ContextCompat.startForegroundService(this, svcIntent)
-                Toast.makeText(this, "J.A.R.V.I.S. dihidupkan!", Toast.LENGTH_SHORT).show()
-                previewDynamicBar()
-            } catch (e: Exception) {
-                prefs.edit().putBoolean("jarvis_enabled", false).apply()
-                serviceCard.toggleView?.setChecked(false, animate = true)
-                Toast.makeText(this, "Gagal menyalakan Jarvis: ${e.message}", Toast.LENGTH_LONG).show()
-            }
+    private fun buildDiagnosticText(): String {
+        val micOk = hasMicPermission()
+        val contactsOk = hasContactsPermission()
+        val overlayOk = Settings.canDrawOverlays(this)
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
+        val accessOk = JarvisAccessibilityService.instance != null
+        val enabled = prefs.getBoolean("jarvis_enabled", false)
+        val runningNow = isJarvisServiceRunning()
+
+        val vlEnabled = VoicePrintManager.isEnabled(this)
+        val vlHasProfile = VoicePrintManager.loadOwnerProfile(this) != null
+        val vlPipe = VoicePrintManager.getPipeStatus(this)
+        val vlThreshold = VoicePrintManager.getThreshold(this)
+        val vlStatusText = when {
+            !vlHasProfile -> "Belum Rekam"
+            !vlEnabled -> "Nonaktif"
+            vlPipe == "active" -> "AKTIF ($vlThreshold%) - Pipe"
+            vlPipe == "fallback_google" -> "TERBLOKIR (Google tolak Pipe)"
+            vlPipe == "unsupported_sdk" -> "Butuh Android 13+"
+            vlPipe == "mic_error" -> "Error Mic"
+            else -> "AKTIF ($vlThreshold%) - Siap"
+        }
+
+        val auCfg = UnlockConfigManager.loadConfig(this)
+        val auStatusText = if (auCfg.enabled) {
+            "AKTIF (${auCfg.taps.size} ketuk, ${UnlockConfigManager.speedLabel(auCfg)})"
         } else {
-            prefs.edit().putBoolean("jarvis_enabled", false).apply()
-            DynamicBarController.hideImmediate()
-            try {
-                stopService(Intent(this, JarvisService::class.java))
-            } catch (_: Exception) {
-            }
-            Toast.makeText(this, "J.A.R.V.I.S. dimatikan.", Toast.LENGTH_SHORT).show()
+            "Nonaktif"
         }
-        refreshAllStatus()
+
+        val waCfg = WaCallConfigManager.loadConfig(this)
+        val waCallStatusText = when {
+            !waCfg.enabled -> "Nonaktif"
+            waCfg.hasVoicePoint() && waCfg.hasVideoPoint() -> "AKTIF (TEL & VC)"
+            waCfg.hasVoicePoint() -> "AKTIF (TEL saja)"
+            waCfg.hasVideoPoint() -> "AKTIF (VC saja)"
+            else -> "AKTIF (Titik belum diatur)"
+        }
+
+        val dbStatusText = if (DynamicBarController.isEnabled(this)) "AKTIF" else "Nonaktif"
+        val auLast = UnlockConfigManager.getLastResult(this)
+        val lastCheck = VoicePrintManager.getLastCheck(this)
+        val lastCrash = VoicePrintManager.getLastCrash(this)
+
+        return buildString {
+            append(if (enabled) "Status Service: AKTIF DI BACKGROUND" else "Status Service: NONAKTIF")
+            append(if (runningNow) " (Berjalan)\n" else " (Tidak terdeteksi)\n")
+            append("Mic: ${if (micOk) "OK" else "Belum"} | ")
+            append("Kontak: ${if (contactsOk) "OK" else "Belum"} | ")
+            append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
+            append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
+            append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
+            append("Voice Lock: $vlStatusText\n")
+            append("Dynamic Bar: $dbStatusText | Auto Unlock: $auStatusText\n")
+            append("Auto Click WA: $waCallStatusText")
+            if (auLast.isNotEmpty()) append("\nHasil unlock: $auLast")
+            if (lastCheck.isNotEmpty()) append("\nCek suara: $lastCheck")
+            if (lastCrash.isNotEmpty()) append("\nError terakhir: $lastCrash")
+        }
     }
 
-    private fun previewDynamicBar() {
-        if (!canDrawOverlay()) {
-            Toast.makeText(this, "Aktifkan izin Tampil di Atas Aplikasi dulu.", Toast.LENGTH_SHORT).show()
-            openOverlaySettings()
-            return
-        }
-        DynamicBarController.show(
-            this,
-            "J.A.R.V.I.S. • ${JarvisHudUi.CREATOR_WATERMARK}",
-            DynamicBarController.STATE_SPEAKING
-        )
-        DynamicBarController.hideWithDelay(2600L)
-    }
-
-    // ==================== IZIN & DIAGNOSTIK ====================
+    // ==================== IZIN ====================
 
     private data class PermItem(
         val label: String,
@@ -406,99 +602,79 @@ class MainActivity : Activity() {
     private fun buildPermissionItems(): List<PermItem> {
         val list = ArrayList<PermItem>(9)
 
+        list.add(PermItem("Mikrofon", hasMicPermission()) {
+            requestAllRequiredPermissions()
+        })
+        list.add(PermItem("Kontak (WA Chat & Call)", hasContactsPermission()) {
+            requestAllRequiredPermissions()
+        })
         list.add(
-            PermItem("Mikrofon", hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                requestRuntimePermissions()
-            }
-        )
-        list.add(
-            PermItem("Kontak (WA Chat & Call)", hasPermission(Manifest.permission.READ_CONTACTS)) {
-                requestRuntimePermissions()
-            }
-        )
-        list.add(
-            PermItem("Kamera (Senter)", hasPermission(Manifest.permission.CAMERA)) {
-                requestRuntimePermissions()
+            PermItem(
+                "Kamera (Senter)",
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+            ) {
+                permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
             }
         )
         val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
-        list.add(
-            PermItem("Notifikasi", notifOk) {
-                requestRuntimePermissions()
-            }
-        )
-        list.add(
-            PermItem("Tampil di Atas Aplikasi", canDrawOverlay()) {
-                openOverlaySettings()
-            }
-        )
-        list.add(
-            PermItem("Aksesibilitas Jarvis", JarvisAccessibilityService.instance != null) {
-                openSafeIntent(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        )
+        list.add(PermItem("Notifikasi", notifOk) {
+            requestAllRequiredPermissions()
+        })
+        list.add(PermItem("Tampil di Atas Aplikasi (Overlay)", Settings.canDrawOverlays(this)) {
+            openOverlaySettings()
+        })
+        list.add(PermItem("Aksesibilitas Jarvis", JarvisAccessibilityService.instance != null) {
+            Toast.makeText(
+                this,
+                "Cari 'Jarvis Assistant' di Layanan Terinstal lalu aktifkan",
+                Toast.LENGTH_LONG
+            ).show()
+            openSafeIntent(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
         val writeOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Settings.System.canWrite(this)
         } else {
             true
         }
-        list.add(
-            PermItem("Ubah Pengaturan Sistem", writeOk) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    openSafeIntent(
-                        Intent(
-                            Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
-                }
+        list.add(PermItem("Ubah Pengaturan Sistem", writeOk) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                openSafeIntent(
+                    Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
+                )
             }
-        )
+        })
         val dndOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.isNotificationPolicyAccessGranted
         } else {
             true
         }
-        list.add(
-            PermItem("Akses Jangan Ganggu (DND)", dndOk) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    openSafeIntent(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                }
+        list.add(PermItem("Akses Jangan Ganggu (DND)", dndOk) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                openSafeIntent(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
             }
-        )
-        val batteryOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            pm.isIgnoringBatteryOptimizations(packageName)
-        } else {
-            true
-        }
-        list.add(
-            PermItem("Abaikan Optimasi Baterai", batteryOk) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    openSafeIntent(
-                        Intent(
-                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
+        })
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        list.add(PermItem("Abaikan Optimasi Baterai", pm.isIgnoringBatteryOptimizations(packageName)) {
+            openSafeIntent(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
                 }
-            }
-        )
+            )
+        })
 
         return list
     }
 
     private fun showPermissionsDialog() {
         val items = buildPermissionItems()
-        val labels = items.map {
-            val mark = if (it.granted) "✓" else "✗"
-            "$mark  ${it.label}"
-        }.toTypedArray()
+        val labels = items.map { "${if (it.granted) "✓" else "✗"}  ${it.label}" }.toTypedArray()
 
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Izin & Akses Sistem")
@@ -506,65 +682,73 @@ class MainActivity : Activity() {
                 items[which].action.invoke()
             }
             .setPositiveButton("Minta Izin Dasar") { _, _ ->
-                requestRuntimePermissions()
+                requestAllRequiredPermissions()
             }
-            .setNeutralButton("Tes Dynamic Bar") { _, _ ->
-                previewDynamicBar()
+            .setNeutralButton("Diagnostik") { _, _ ->
+                AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Status Diagnostik Jarvis")
+                    .setMessage(buildDiagnosticText())
+                    .setPositiveButton("Tes Dynamic Bar") { _, _ ->
+                        runDynamicBarPreview()
+                    }
+                    .setNegativeButton("Tutup", null)
+                    .show()
             }
             .setNegativeButton("Tutup", null)
             .show()
     }
 
-    private fun requestRuntimePermissions() {
-        val wanted = ArrayList<String>(4)
-        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) wanted.add(Manifest.permission.RECORD_AUDIO)
-        if (!hasPermission(Manifest.permission.READ_CONTACTS)) wanted.add(Manifest.permission.READ_CONTACTS)
-        if (!hasPermission(Manifest.permission.CAMERA)) wanted.add(Manifest.permission.CAMERA)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-        ) {
-            wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+    private fun hasMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasContactsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestAllRequiredPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun checkSpecialPermissions() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Aktifkan izin 'Tampil di atas aplikasi lain'", Toast.LENGTH_LONG).show()
+            openOverlaySettings()
+            return
         }
 
-        if (wanted.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, wanted.toTypedArray(), REQ_RUNTIME_PERMS)
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            Toast.makeText(
+                this,
+                "Pilih 'Izinkan' agar Jarvis tidak dimatikan sistem di background",
+                Toast.LENGTH_LONG
+            ).show()
+            openSafeIntent(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
         } else {
-            Toast.makeText(this, "Semua izin dasar sudah aktif!", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_RUNTIME_PERMS) {
-            refreshAllStatus()
-        }
-    }
-
-    private fun hasPermission(permission: String): Boolean {
-        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun canDrawOverlay(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Settings.canDrawOverlays(this)
-        } else {
-            true
+            Toast.makeText(this, "Izin dasar lengkap!", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun openOverlaySettings() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            openSafeIntent(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-            )
-        }
+        openSafeIntent(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+        )
     }
 
     private fun openActivitySafe(target: Class<out Activity>) {
@@ -578,7 +762,7 @@ class MainActivity : Activity() {
     private fun openSafeIntent(intent: Intent) {
         try {
             startActivity(intent)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Toast.makeText(this, "Menu tidak tersedia di perangkat ini.", Toast.LENGTH_SHORT).show()
         }
     }
