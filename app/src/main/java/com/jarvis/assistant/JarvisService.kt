@@ -121,6 +121,11 @@ class JarvisService : Service(), RecognitionListener {
         private val MULTI_SPACE_REGEX = Regex("""\s+""")
         private val FINDER_VERB_REGEX = Regex("""\b(cari|dimana|di mana|mana|panggil|bunyikan|hilang|ping)\b""")
         private val FINDER_STOP_REGEX = Regex("""\b(stop|berhenti|matikan|diam|ketemu|cukup|udah|sudah)\b""")
+        private val GH_AUTO_PASTE_REGEX = Regex("""\b(update|ganti|paste|tempel|timpa|perbarui|ubah|replace)\b""")
+        private val GH_OPEN_REGEX = Regex("""\b(buka|cari|edit|lihat|tampilkan|open)\b""")
+        private val GH_FILE_CONTEXT_REGEX = Regex("""\b(github|git hub|repo|file|kode|code|script|skrip)\b|\.(kt|java|xml|json|gradle|kts|md|txt)\b""")
+        private val GH_CODE_EXT_REGEX = Regex("""\.(kt|java|xml|json|gradle|kts|md|txt)\b""")
+        private val GH_SPEED_REGEX = Regex("""\b(santai|pelan|lambat|cepat|ngebut|kencang|normal|sedang)\b""")
     }
 
     override fun onCreate() {
@@ -806,6 +811,62 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun isCloseGitHubPanelCommand(lower: String): Boolean {
+        return (lower.contains("tutup") || lower.contains("hilangkan") || lower.contains("sembunyi")) &&
+            (lower.contains("panel github") || lower.contains("tombol github") || lower.contains("panel paste"))
+    }
+
+    private fun isGitHubCommand(rawText: String): Boolean {
+        val cmd = rawText.lowercase(Locale("id", "ID")).trim()
+        if (cmd.isEmpty()) return false
+
+        if (isCloseGitHubPanelCommand(cmd)) return true
+        if ((cmd.contains("buka") || cmd.contains("munculkan") || cmd.contains("tampilkan")) &&
+            (cmd.contains("panel github") || cmd.contains("tombol github") || cmd.contains("panel paste"))
+        ) {
+            return true
+        }
+
+        if (cmd.contains("kecepatan") &&
+            (cmd.contains("paste") || cmd.contains("github") || cmd.contains("git hub")) &&
+            GH_SPEED_REGEX.containsMatchIn(cmd)
+        ) {
+            return true
+        }
+
+        val wantsAutoPaste = GH_AUTO_PASTE_REGEX.containsMatchIn(cmd)
+        val wantsOpen = GH_OPEN_REGEX.containsMatchIn(cmd)
+        if (!wantsAutoPaste && !wantsOpen) return false
+        if (!GH_FILE_CONTEXT_REGEX.containsMatchIn(cmd)) return false
+
+        val isExplicitGithub = cmd.contains("github") || cmd.contains("git hub") || cmd.contains("repo")
+        val hasCodeHint = cmd.contains("kode") || cmd.contains("code") ||
+            GH_CODE_EXT_REGEX.containsMatchIn(cmd) ||
+            cmd.contains("titik kt") || cmd.contains("dot kt") ||
+            cmd.contains("titik xml") || cmd.contains("dot xml") ||
+            cmd.contains("phone finder") || cmd.contains("phonefinder") ||
+            cmd.contains("jarvis service") || cmd.contains("jarvisservice") ||
+            cmd.contains("android manifest") || cmd.contains("androidmanifest")
+        return isExplicitGithub || hasCodeHint
+    }
+
+    private fun handleGitHubVoiceCommand(rawText: String, isScreenLockedOrOff: Boolean): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        if (!isGitHubCommand(lower)) return false
+
+        if (isScreenLockedOrOff && !isCloseGitHubPanelCommand(lower)) {
+            wakeUpDeviceScreen(unlock = false)
+            speak("Buka kunci layar dulu ya tuan sebelum membuka GitHub.", enterCommandModeAfter = false)
+            return true
+        }
+
+        return GitHubCodeHelper.handleVoiceCommand(this, rawText) { msg ->
+            mainHandler.post {
+                speak(msg, enterCommandModeAfter = false)
+            }
+        }
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -838,6 +899,19 @@ class JarvisService : Service(), RecognitionListener {
         if (GuardModeManager.isEnabled(this)) {
             handleGuardModeSpokenText(norm.raw, text, norm.hasWakeWord, isFinal, now, isScreenOff, isScreenLockedOrOff)
             return
+        }
+
+        // 0-GH. Perintah GitHub Auto-Edit & Paste (WAJIB di atas PhoneFinder, AutoSearch & ControlPanel)
+        if (isFinal && norm.hasWakeWord && isGitHubCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (handleGitHubVoiceCommand(norm.raw, isScreenLockedOrOff)) {
+                return
+            }
         }
 
         // 0-FINDER. Cari J.A.R.V.I.S. <-> F.R.I.D.A.Y. lintas 2 HP (WAJIB di atas Auto Search Google)
@@ -1964,6 +2038,10 @@ class JarvisService : Service(), RecognitionListener {
         val replyReq = NotificationReplyManager.parseDirectReplyCommand(rawCommand)
         if (replyReq != null) {
             handleDirectReplyCommand(replyReq, isScreenLockedOrOff)
+            return
+        }
+
+        if (handleGitHubVoiceCommand(rawCommand, isScreenLockedOrOff)) {
             return
         }
 
