@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var voiceLockCard: JarvisHudUi.HudCardRefs
     private lateinit var autoUnlockCard: JarvisHudUi.HudCardRefs
     private lateinit var waCallCard: JarvisHudUi.HudCardRefs
+    private lateinit var githubBotCard: JarvisHudUi.HudCardRefs
     private lateinit var permissionCard: JarvisHudUi.HudCardRefs
 
     private val permissionLauncher = registerForActivityResult(
@@ -301,7 +302,19 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(waCallCard.root)
 
-        // Kartu 8: Izin Sistem & Diagnostik Lengkap
+        // Kartu 8: GitHub Auto Create & Paste
+        githubBotCard = JarvisHudUi.createHudCard(
+            context = this,
+            icon = JarvisHudUi.HudIcon.ARC,
+            title = "GitHub Auto Create & Paste",
+            subtitle = "Atur 7 pin, navigasi, & alur buat file baru"
+        )
+        githubBotCard.root.setOnClickListener {
+            openActivitySafe(GitHubCreateBotActivity::class.java)
+        }
+        content.addView(githubBotCard.root)
+
+        // Kartu 9: Izin Sistem & Diagnostik Lengkap
         permissionCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.PERMISSIONS,
@@ -404,6 +417,7 @@ class MainActivity : AppCompatActivity() {
             voiceLockCard,
             autoUnlockCard,
             waCallCard,
+            githubBotCard,
             permissionCard
         )
         for (card in allCards) {
@@ -590,6 +604,11 @@ class MainActivity : AppCompatActivity() {
         }
         waCallCard.subtitleView.text = waCallStatusText
 
+        val ghCfg = GitHubCreateBot.loadConfig(this)
+        val ghFlow = if (ghCfg.autoCopyInGemini) "Full Auto" else "Manual Copy"
+        val ghOpen = if (ghCfg.useDirectNewUrl) "Direct /new" else "Pin ⋯"
+        githubBotCard.subtitleView.text = "${ghCfg.repo} (${ghCfg.branch}) • $ghOpen • $ghFlow"
+
         val permItems = buildPermissionItems()
         val grantedCount = permItems.count { it.granted }
         permissionCard.actionBadge?.text = "$grantedCount/${permItems.size} ›"
@@ -673,6 +692,7 @@ class MainActivity : AppCompatActivity() {
             else -> "AKTIF (Titik belum diatur)"
         }
 
+        val ghCfg = GitHubCreateBot.loadConfig(this)
         val dbStatusText = if (DynamicBarController.isEnabled(this)) "AKTIF" else "Nonaktif"
         val auLast = UnlockConfigManager.getLastResult(this)
         val lastCheck = VoicePrintManager.getLastCheck(this)
@@ -691,7 +711,8 @@ class MainActivity : AppCompatActivity() {
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
             append("Voice Lock: $vlStatusText\n")
             append("Dynamic Bar: $dbStatusText | Auto Unlock: $auStatusText\n")
-            append("Auto Click WA: $waCallStatusText")
+            append("Auto Click WA: $waCallStatusText\n")
+            append("GitHub Bot: ${ghCfg.repo} (${ghCfg.branch})")
             if (auLast.isNotEmpty()) append("\nHasil unlock: $auLast")
             if (lastCheck.isNotEmpty()) append("\nCek suara: $lastCheck")
             if (lastCrash.isNotEmpty()) append("\nError terakhir: $lastCrash")
