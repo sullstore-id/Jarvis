@@ -813,12 +813,19 @@ class JarvisService : Service(), RecognitionListener {
 
     private fun isCloseGitHubPanelCommand(lower: String): Boolean {
         return (lower.contains("tutup") || lower.contains("hilangkan") || lower.contains("sembunyi")) &&
-            (lower.contains("panel github") || lower.contains("tombol github") || lower.contains("panel paste"))
+            (lower.contains("panel github") ||
+                lower.contains("tombol github") ||
+                lower.contains("panel paste") ||
+                lower.contains("navigasi github") ||
+                lower.contains("bot github") ||
+                lower.contains("panel buat file"))
     }
 
     private fun isGitHubCommand(rawText: String): Boolean {
         val cmd = rawText.lowercase(Locale("id", "ID")).trim()
         if (cmd.isEmpty()) return false
+
+        if (GitHubCreateBot.isCreateCommand(cmd)) return true
 
         if (isCloseGitHubPanelCommand(cmd)) return true
         if ((cmd.contains("buka") || cmd.contains("munculkan") || cmd.contains("tampilkan")) &&
@@ -857,6 +864,15 @@ class JarvisService : Service(), RecognitionListener {
         if (isScreenLockedOrOff && !isCloseGitHubPanelCommand(lower)) {
             wakeUpDeviceScreen(unlock = false)
             speak("Buka kunci layar dulu ya tuan sebelum membuka GitHub.", enterCommandModeAfter = false)
+            return true
+        }
+
+        if (GitHubCreateBot.handleVoiceCommand(this, rawText) { msg ->
+                mainHandler.post {
+                    speak(msg, enterCommandModeAfter = false)
+                }
+            }
+        ) {
             return true
         }
 
