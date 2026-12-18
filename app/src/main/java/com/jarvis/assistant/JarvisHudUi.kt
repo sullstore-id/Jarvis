@@ -41,6 +41,7 @@ object JarvisHudUi {
 
     enum class HudIcon {
         ARC,
+        PERSONA,
         SHIELD,
         VOICE,
         UNLOCK,
@@ -56,10 +57,12 @@ object JarvisHudUi {
 
     data class HudCardRefs(
         val root: LinearLayout,
+        val iconView: HudIconView,
         val titleView: TextView,
         val subtitleView: TextView,
         val toggleView: NeonToggleView?,
-        val actionBadge: TextView?
+        val actionBadge: TextView?,
+        val isFeatured: Boolean
     )
 
     fun dp(context: Context, value: Int): Int {
@@ -87,6 +90,8 @@ object JarvisHudUi {
         withToggle: Boolean = false,
         badgeLabel: String? = null
     ): HudCardRefs {
+        val p = AssistantPersona.activePalette
+
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -126,14 +131,14 @@ object JarvisHudUi {
 
         val titleView = TextView(context).apply {
             text = title
-            setTextColor(COLOR_TEXT_WHITE)
+            setTextColor(p.textWhite)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isFeatured) 15.5f else 14f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setShadowLayer(dpF(context, 6f), 0f, 0f, Color.argb(95, 0, 210, 255))
+            setShadowLayer(dpF(context, 6f), 0f, 0f, Color.argb(95, p.accentR, p.accentG, p.accentB))
         }
         val subtitleView = TextView(context).apply {
             text = subtitle
-            setTextColor(if (isFeatured) Color.rgb(156, 222, 244) else COLOR_TEXT_DIM)
+            setTextColor(if (isFeatured) p.textFeaturedSub else p.textDim)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isFeatured) 11.8f else 11.2f)
             setLineSpacing(dpF(context, 1.5f), 1f)
             setPadding(0, dp(context, 2), 0, 0)
@@ -153,7 +158,7 @@ object JarvisHudUi {
         } else {
             actionBadge = TextView(context).apply {
                 text = badgeLabel ?: "ATUR ›"
-                setTextColor(COLOR_CYAN_BRIGHT)
+                setTextColor(p.accentBright)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
@@ -165,7 +170,26 @@ object JarvisHudUi {
             card.addView(actionBadge)
         }
 
-        return HudCardRefs(card, titleView, subtitleView, toggleView, actionBadge)
+        return HudCardRefs(card, iconView, titleView, subtitleView, toggleView, actionBadge, isFeatured)
+    }
+
+    fun applyCardTheme(context: Context, refs: HudCardRefs) {
+        val p = AssistantPersona.activePalette
+        refs.titleView.setTextColor(p.textWhite)
+        refs.titleView.setShadowLayer(
+            dpF(context, 6f),
+            0f,
+            0f,
+            Color.argb(95, p.accentR, p.accentG, p.accentB)
+        )
+        refs.subtitleView.setTextColor(if (refs.isFeatured) p.textFeaturedSub else p.textDim)
+        refs.iconView.invalidate()
+        refs.toggleView?.invalidate()
+        refs.actionBadge?.setTextColor(p.accentBright)
+        refs.actionBadge?.background?.invalidateSelf()
+        refs.actionBadge?.invalidate()
+        refs.root.background?.invalidateSelf()
+        refs.root.invalidate()
     }
 
     // ==================== BACKGROUND HUD ====================
@@ -183,33 +207,38 @@ object JarvisHudUi {
             setWillNotDraw(false)
         }
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
+        private fun rebuildShaders(w: Int, h: Int) {
             if (w <= 0 || h <= 0) return
+            val p = AssistantPersona.activePalette
 
             bgPaint.shader = LinearGradient(
                 0f, 0f, w * 0.4f, h.toFloat(),
-                intArrayOf(
-                    Color.rgb(2, 10, 20),
-                    Color.rgb(4, 21, 38),
-                    Color.rgb(2, 11, 22),
-                    Color.rgb(1, 5, 11)
-                ),
+                p.bgStops,
                 floatArrayOf(0f, 0.25f, 0.65f, 1f),
                 Shader.TileMode.CLAMP
             )
             glowTopPaint.shader = RadialGradient(
                 w * 0.50f, h * 0.14f, w * 0.72f,
-                Color.argb(90, 0, 178, 255),
+                p.glowTop,
                 Color.TRANSPARENT,
                 Shader.TileMode.CLAMP
             )
             glowBottomPaint.shader = RadialGradient(
                 w * 0.90f, h * 0.96f, w * 0.62f,
-                Color.argb(80, 0, 150, 255),
+                p.glowBottom,
                 Color.TRANSPARENT,
                 Shader.TileMode.CLAMP
             )
+        }
+
+        fun refreshTheme() {
+            rebuildShaders(width, height)
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            rebuildShaders(w, h)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -217,23 +246,28 @@ object JarvisHudUi {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
+            val p = AssistantPersona.activePalette
             canvas.drawRect(0f, 0f, w, h, bgPaint)
             canvas.drawRect(0f, 0f, w, h, glowTopPaint)
             canvas.drawRect(0f, 0f, w, h, glowBottomPaint)
 
-            // Garis diagonal cahaya seperti referensi HUD
-            streakPaint.color = Color.argb(26, 0, 220, 255)
+            streakPaint.color = p.streakSoft
             streakPaint.strokeWidth = dpF(context, 1.5f)
             canvas.drawLine(w * 0.76f, 0f, w * 0.34f, h * 0.28f, streakPaint)
             canvas.drawLine(w * 0.08f, h * 0.05f, w * 0.32f, h * 0.18f, streakPaint)
             canvas.drawLine(w * 0.04f, h * 0.85f, w * 0.28f, h, streakPaint)
 
-            streakPaint.color = Color.argb(46, 80, 232, 255)
+            streakPaint.color = p.streakBright
             streakPaint.strokeWidth = dpF(context, 2.2f)
             canvas.drawLine(w * 1.02f, h * 0.79f, w * 0.78f, h * 1.01f, streakPaint)
 
-            streakPaint.color = Color.argb(18, 0, 210, 255)
-            streakPaint.strokeWidth = dpF(context, 1f)
+            // Aksen garis halus teal tipis khusus Mode F.R.I.D.A.Y.
+            if (AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY) {
+                streakPaint.color = Color.argb(38, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                streakPaint.color = Color.argb(18, p.accentR, p.accentG, p.accentB)
+            }
+            streakPaint.strokeWidth = dpF(context, 1.1f)
             canvas.drawLine(w * 1.0f, h * 0.22f, w * 0.78f, h * 0.36f, streakPaint)
             canvas.drawLine(0f, h * 0.43f, w * 0.14f, h * 0.36f, streakPaint)
 
@@ -243,41 +277,50 @@ object JarvisHudUi {
 
     // ==================== LENCANA KANAN ATAS ====================
 
-    class TopBadgeView(context: Context, private val label: String) : View(context) {
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(195, 5, 22, 36)
-            style = Paint.Style.FILL
-        }
+    class TopBadgeView(context: Context, private var label: String) : View(context) {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(75, 0, 220, 255)
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 3f)
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(215, 70, 232, 255)
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 1.1f)
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(212, 248, 255)
             textAlign = Paint.Align.CENTER
             textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, resources.displayMetrics)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.12f
+            letterSpacing = 0.10f
         }
         private val path = Path()
 
+        fun setLabel(newLabel: String) {
+            label = newLabel
+            invalidate()
+        }
+
+        fun refreshTheme() {
+            invalidate()
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val w = dp(context, 118)
+            val w = dp(context, 122)
             val h = dp(context, 30)
             setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
         }
 
         override fun onDraw(canvas: Canvas) {
+            val p = AssistantPersona.activePalette
             val w = width.toFloat()
             val h = height.toFloat()
             val pad = dpF(context, 2f)
             val cut = dpF(context, 12f)
+
+            fillPaint.color = p.badgeFill
+            glowPaint.color = Color.argb(75, p.accentR, p.accentG, p.accentB)
+            borderPaint.color = Color.argb(215, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
+            textPaint.color = p.badgeText
 
             path.reset()
             path.moveTo(pad + cut, pad)
@@ -325,12 +368,10 @@ object JarvisHudUi {
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 1.8f)
-            color = Color.argb(235, 118, 244, 255)
         }
         private val innerBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 1f)
-            color = Color.argb(72, 200, 248, 255)
         }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val decoLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -338,21 +379,18 @@ object JarvisHudUi {
             strokeCap = Paint.Cap.ROUND
         }
         private val pillFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(2, 6, 12)
+            color = Color.rgb(4, 4, 6)
         }
         private val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 1.2f)
-            color = Color.argb(180, 0, 224, 255)
         }
         private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(228, 248, 255)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            letterSpacing = 0.14f
+            letterSpacing = 0.13f
         }
         private val watermarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(112, 238, 255)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             letterSpacing = 0.13f
         }
@@ -362,7 +400,6 @@ object JarvisHudUi {
         }
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(125, 160, 215, 235)
             textAlign = Paint.Align.RIGHT
         }
 
@@ -435,14 +472,15 @@ object JarvisHudUi {
             return super.onTouchEvent(event)
         }
 
-        override fun performClick(): Boolean {
-            return super.performClick()
-        }
+        override fun performClick(): Boolean = super.performClick()
 
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
+
+            val p = AssistantPersona.activePalette
+            val isFriday = AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
 
             val inset = dpF(context, 6f)
             val radius = dpF(context, 28f)
@@ -454,12 +492,12 @@ object JarvisHudUi {
                 outerRect.bottom - dpF(context, 5f)
             )
 
-            // Halo luar cyan
-            glowPaint.color = Color.argb(38, 0, 218, 255)
+            // Halo luar
+            glowPaint.color = Color.argb(40, p.accentR, p.accentG, p.accentB)
             glowPaint.strokeWidth = dpF(context, 9f)
             canvas.drawRoundRect(outerRect, radius, radius, glowPaint)
 
-            glowPaint.color = Color.argb(95, 0, 224, 255)
+            glowPaint.color = Color.argb(98, p.accentR, p.accentG, p.accentB)
             glowPaint.strokeWidth = dpF(context, 4f)
             canvas.drawRoundRect(outerRect, radius, radius, glowPaint)
 
@@ -471,42 +509,42 @@ object JarvisHudUi {
 
             bgPaint.shader = LinearGradient(
                 0f, 0f, w, h,
-                intArrayOf(
-                    Color.argb(235, 6, 20, 34),
-                    Color.argb(230, 12, 34, 56),
-                    Color.argb(238, 4, 15, 28)
-                ),
+                p.heroFillStops,
                 floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(outerRect, bgPaint)
 
-            // Cahaya radial atas & kanan
+            // Cahaya radial kanan & atas
             sheenPaint.shader = RadialGradient(
-                w * 0.78f, h * 0.42f, w * 0.45f,
-                Color.argb(105, 0, 198, 255),
+                w * 0.78f, h * 0.48f, w * 0.45f,
+                Color.argb(100, p.accentR, p.accentG, p.accentB),
                 Color.TRANSPARENT,
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(outerRect, sheenPaint)
 
             sheenPaint.shader = RadialGradient(
-                w * 0.50f, outerRect.top, w * 0.48f,
-                Color.argb(72, 130, 240, 255),
+                w * 0.50f, outerRect.top, w * 0.46f,
+                Color.argb(66, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright)),
                 Color.TRANSPARENT,
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(outerRect, sheenPaint)
 
-            // Ornamen cincin radar HUD kiri bawah
+            // Ornamen kiri bawah
             val radarCx = outerRect.left + w * 0.16f
             val radarCy = outerRect.bottom - dpF(context, 14f)
-            decoLinePaint.color = Color.argb(45, 0, 224, 255)
+            decoLinePaint.color = Color.argb(42, p.accentR, p.accentG, p.accentB)
             decoLinePaint.strokeWidth = dpF(context, 1.1f)
             canvas.drawCircle(radarCx, radarCy, dpF(context, 48f), decoLinePaint)
             canvas.drawCircle(radarCx, radarCy, dpF(context, 36f), decoLinePaint)
             canvas.drawCircle(radarCx, radarCy, dpF(context, 22f), decoLinePaint)
-            decoLinePaint.color = Color.argb(85, 0, 232, 255)
+            decoLinePaint.color = if (isFriday) {
+                Color.argb(120, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                Color.argb(85, p.accentR, p.accentG, p.accentB)
+            }
             decoLinePaint.strokeWidth = dpF(context, 2.2f)
             canvas.drawArc(
                 radarCx - dpF(context, 42f), radarCy - dpF(context, 42f),
@@ -514,13 +552,24 @@ object JarvisHudUi {
                 200f, 55f, false, decoLinePaint
             )
 
-            // Ornamen siluet visor HUD kanan (ringan tanpa bitmap)
-            drawWireframeAccent(canvas, w * 0.77f, h * 0.56f, min(w * 0.19f, h * 0.40f))
+            // Ornamen kanan sesuai persona aktif
+            if (isFriday) {
+                drawFridayRingAccent(canvas, w * 0.78f, h * 0.55f, min(w * 0.19f, h * 0.36f))
+            } else {
+                drawJarvisWireframeAccent(canvas, w * 0.77f, h * 0.56f, min(w * 0.19f, h * 0.40f))
+            }
 
             canvas.restore()
 
             // Bingkai ganda
+            borderPaint.color = Color.argb(235, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
             canvas.drawRoundRect(outerRect, radius, radius, borderPaint)
+
+            innerBorderPaint.color = if (isFriday) {
+                Color.argb(85, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                Color.argb(72, 200, 248, 255)
+            }
             canvas.drawRoundRect(innerRect, radius - dpF(context, 4f), radius - dpF(context, 4f), innerBorderPaint)
 
             // Mini Dynamic Bar di tengah atas
@@ -532,17 +581,18 @@ object JarvisHudUi {
                 w / 2f + pillW / 2f,
                 outerRect.top - dpF(context, 2f) + pillH
             )
-            glowPaint.color = Color.argb(72, 0, 224, 255)
+            glowPaint.color = Color.argb(72, p.accentR, p.accentG, p.accentB)
             glowPaint.strokeWidth = dpF(context, 4f)
             canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, glowPaint)
             canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, pillFillPaint)
+            pillBorderPaint.color = Color.argb(190, p.accentR, p.accentG, p.accentB)
             canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, pillBorderPaint)
 
-            // Ikon gembok / perisai kiri di Mini Dynamic Bar
+            // Ikon gembok kiri
             val lockCx = pillRect.left + dpF(context, 18f)
             val lockCy = pillRect.centerY()
             iconPaint.style = Paint.Style.FILL
-            iconPaint.color = if (isGuardActive) COLOR_CYAN_BRIGHT else Color.WHITE
+            iconPaint.color = if (isGuardActive) p.accentBright else Color.WHITE
             val lockR = dpF(context, 5f)
             canvas.drawRoundRect(
                 lockCx - lockR, lockCy - dpF(context, 1f),
@@ -562,45 +612,55 @@ object JarvisHudUi {
             val miniCy = pillRect.centerY()
             val miniR = dpF(context, 9.5f)
             ringRect.set(miniCx - miniR, miniCy - miniR, miniCx + miniR, miniCy + miniR)
-            decoLinePaint.color = Color.argb(65, 0, 210, 255)
+            decoLinePaint.color = if (isFriday) {
+                Color.argb(145, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                Color.argb(65, p.accentR, p.accentG, p.accentB)
+            }
             decoLinePaint.strokeWidth = dpF(context, 2.2f)
             canvas.drawCircle(miniCx, miniCy, miniR, decoLinePaint)
-            decoLinePaint.color = if (isSystemOnline) COLOR_CYAN_BRIGHT else Color.rgb(92, 130, 152)
+            decoLinePaint.color = if (isSystemOnline) p.accentBright else Color.rgb(122, 128, 134)
             decoLinePaint.strokeWidth = dpF(context, 2.6f)
             canvas.drawArc(ringRect, spinAngle - 90f, 235f, false, decoLinePaint)
-            dotPaint.color = if (isSystemOnline) COLOR_CYAN_BRIGHT else Color.rgb(100, 130, 148)
+            dotPaint.color = if (isSystemOnline) p.accentBright else Color.rgb(122, 128, 134)
             canvas.drawCircle(miniCx, miniCy, dpF(context, 2.4f), dotPaint)
 
             // Konten teks slide aktif
             val cur = slides.getOrElse(slideIndex) { slides[0] }
-            val textX = outerRect.left + dpF(context, 24f)
+            val textX = outerRect.left + dpF(context, 22f)
 
-            val mainSize = (w * 0.088f).coerceIn(dpF(context, 22f), dpF(context, 33f))
+            val mainSize = (w * 0.084f).coerceIn(dpF(context, 21f), dpF(context, 31f))
+            titlePaint.color = p.textWhite
             titlePaint.textSize = if (slideIndex == 0) mainSize else mainSize * 0.78f
-            titlePaint.setShadowLayer(dpF(context, 10f), 0f, 0f, Color.argb(120, 0, 215, 255))
+            titlePaint.setShadowLayer(dpF(context, 10f), 0f, 0f, Color.argb(145, p.accentR, p.accentG, p.accentB))
             val titleY = outerRect.top + h * 0.45f
             canvas.drawText(cur.title, textX, titleY, titlePaint)
 
-            // Watermark tepat di bawah J.A.R.V.I.S.
+            // Watermark tepat di bawah nama besar
+            watermarkPaint.color = p.accentBright
             watermarkPaint.textSize = if (slideIndex == 0) {
-                (w * 0.036f).coerceIn(dpF(context, 11f), dpF(context, 14f))
+                (w * 0.035f).coerceIn(dpF(context, 11f), dpF(context, 13.5f))
             } else {
-                dpF(context, 11.5f)
+                dpF(context, 11f)
             }
             val subY = titleY + dpF(context, 22f)
             canvas.drawText(cur.subtitle, textX, subY, watermarkPaint)
 
             // Garis pemisah tipis + indikator status live
             val lineY = subY + dpF(context, 12f)
-            decoLinePaint.color = Color.argb(90, 0, 224, 255)
-            decoLinePaint.strokeWidth = dpF(context, 1f)
+            decoLinePaint.color = if (isFriday) {
+                Color.argb(135, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                Color.argb(90, p.accentR, p.accentG, p.accentB)
+            }
+            decoLinePaint.strokeWidth = dpF(context, 1.1f)
             canvas.drawLine(textX, lineY, textX + w * 0.44f, lineY, decoLinePaint)
 
             val badgeY = lineY + dpF(context, 20f)
             val statusColor = when {
-                isGuardActive && isSystemOnline -> COLOR_CYAN_BRIGHT
-                isSystemOnline -> Color.rgb(66, 255, 198)
-                else -> Color.rgb(160, 185, 205)
+                isGuardActive && isSystemOnline -> p.accentBright
+                isSystemOnline -> p.onlineColor
+                else -> p.textDim
             }
             dotPaint.color = statusColor
             canvas.drawCircle(textX + dpF(context, 4f), badgeY - dpF(context, 4f), dpF(context, 3.6f), dotPaint)
@@ -609,16 +669,21 @@ object JarvisHudUi {
             statusPaint.textSize = dpF(context, 10.5f)
             canvas.drawText(cur.statusLine, textX + dpF(context, 13f), badgeY, statusPaint)
 
-            // Petunjuk kecil kanan bawah
+            hintPaint.color = p.hintText
             hintPaint.textSize = dpF(context, 9.5f)
-            canvas.drawText("Tap bar atas: tes • Tap kartu: info", outerRect.right - dpF(context, 18f), outerRect.bottom - dpF(context, 13f), hintPaint)
+            canvas.drawText(
+                "Tap bar atas: tes • Tap kartu: info",
+                outerRect.right - dpF(context, 18f),
+                outerRect.bottom - dpF(context, 13f),
+                hintPaint
+            )
         }
 
-        private fun drawWireframeAccent(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-            decoLinePaint.color = Color.argb(58, 0, 226, 255)
+        private fun drawJarvisWireframeAccent(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+            val p = AssistantPersona.activePalette
+            decoLinePaint.color = Color.argb(58, p.accentR, p.accentG, p.accentB)
             decoLinePaint.strokeWidth = dpF(context, 1.3f)
 
-            // Segienam HUD bergaya helm/core futuristik
             visorPath.reset()
             for (i in 0 until 6) {
                 val angle = Math.toRadians((i * 60 - 90).toDouble())
@@ -629,22 +694,74 @@ object JarvisHudUi {
             visorPath.close()
             canvas.drawPath(visorPath, decoLinePaint)
 
-            decoLinePaint.color = Color.argb(38, 0, 210, 255)
+            decoLinePaint.color = Color.argb(38, p.accentR, p.accentG, p.accentB)
             decoLinePaint.strokeWidth = dpF(context, 1f)
             canvas.drawCircle(cx, cy, r * 0.72f, decoLinePaint)
 
-            // Sorot mata HUD kiri-kanan samar
             decoLinePaint.color = Color.argb(125, 110, 244, 255)
             decoLinePaint.strokeWidth = dpF(context, 3f)
             canvas.drawLine(cx - r * 0.44f, cy - r * 0.08f, cx - r * 0.12f, cy, decoLinePaint)
             canvas.drawLine(cx + r * 0.44f, cy - r * 0.08f, cx + r * 0.12f, cy, decoLinePaint)
 
-            // Cincin arc putus-putus luar
-            decoLinePaint.color = Color.argb(72, 0, 224, 255)
+            decoLinePaint.color = Color.argb(72, p.accentR, p.accentG, p.accentB)
             decoLinePaint.strokeWidth = dpF(context, 1.6f)
             val arcR = r * 1.24f
             canvas.drawArc(cx - arcR, cy - arcR, cx + arcR, cy + arcR, -50f, 100f, false, decoLinePaint)
             canvas.drawArc(cx - arcR, cy - arcR, cx + arcR, cy + arcR, 140f, 75f, false, decoLinePaint)
+        }
+
+        // Cincin bergerigi oranye + busur teal khas F.R.I.D.A.Y.
+        private fun drawFridayRingAccent(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+            val p = AssistantPersona.activePalette
+
+            // Lingkaran luar oranye tebal terpotong
+            decoLinePaint.strokeCap = Paint.Cap.BUTT
+            decoLinePaint.color = Color.argb(175, p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 2.8f)
+            val rOuter = r * 1.18f
+            canvas.drawCircle(cx, cy, rOuter, decoLinePaint)
+
+            // Segmen blok oranye miring di kiri atas & kanan bawah
+            decoLinePaint.color = Color.argb(140, p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 7.5f)
+            val rSeg = r * 1.02f
+            canvas.drawArc(cx - rSeg, cy - rSeg, cx + rSeg, cy + rSeg, 145f, 68f, false, decoLinePaint)
+            canvas.drawArc(cx - rSeg, cy - rSeg, cx + rSeg, cy + rSeg, -28f, 128f, false, decoLinePaint)
+
+            // Garis-garis radial halus (seperti dial referensi F.R.I.D.A.Y.)
+            decoLinePaint.color = Color.argb(145, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
+            decoLinePaint.strokeWidth = dpF(context, 1.4f)
+            val tickIn = r * 0.80f
+            val tickOut = r * 0.94f
+            for (i in 0 until 24) {
+                val deg = i * 15.0 + (spinAngle * 0.15)
+                val rad = Math.toRadians(deg)
+                canvas.drawLine(
+                    cx + (cos(rad) * tickIn).toFloat(),
+                    cy + (sin(rad) * tickIn).toFloat(),
+                    cx + (cos(rad) * tickOut).toFloat(),
+                    cy + (sin(rad) * tickOut).toFloat(),
+                    decoLinePaint
+                )
+            }
+
+            // Busur teal khas cincin dalam foto F.R.I.D.A.Y.
+            decoLinePaint.color = Color.argb(195, p.secondaryR, p.secondaryG, p.secondaryB)
+            decoLinePaint.strokeWidth = dpF(context, 3.2f)
+            val rTeal = r * 0.72f
+            canvas.drawArc(cx - rTeal, cy - rTeal, cx + rTeal, cy + rTeal, -125f, 92f, false, decoLinePaint)
+            canvas.drawArc(cx - rTeal, cy - rTeal, cx + rTeal, cy + rTeal, 152f, 28f, false, decoLinePaint)
+
+            // Cincin inti dalam oranye tipis
+            decoLinePaint.color = Color.argb(215, p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 2.2f)
+            canvas.drawCircle(cx, cy, r * 0.56f, decoLinePaint)
+
+            decoLinePaint.color = Color.argb(65, p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 1f)
+            canvas.drawCircle(cx, cy, r * 0.34f, decoLinePaint)
+
+            decoLinePaint.strokeCap = Paint.Cap.ROUND
         }
     }
 
@@ -659,6 +776,10 @@ object JarvisHudUi {
             invalidate()
         }
 
+        fun refreshTheme() {
+            invalidate()
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             setMeasuredDimension(
                 resolveSize(dp(context, count * 18), widthMeasureSpec),
@@ -667,12 +788,17 @@ object JarvisHudUi {
         }
 
         override fun onDraw(canvas: Canvas) {
+            val p = AssistantPersona.activePalette
             val spacing = dpF(context, 16f)
             val startX = width / 2f - ((count - 1) * spacing) / 2f
             val cy = height / 2f
             for (i in 0 until count) {
                 val isSel = (i == selected)
-                paint.color = if (isSel) COLOR_CYAN_BRIGHT else Color.argb(95, 130, 175, 200)
+                paint.color = if (isSel) {
+                    p.accentBright
+                } else {
+                    Color.argb(95, Color.red(p.textDim), Color.green(p.textDim), Color.blue(p.textDim))
+                }
                 canvas.drawCircle(startX + i * spacing, cy, dpF(context, if (isSel) 4f else 2.8f), paint)
             }
         }
@@ -700,6 +826,9 @@ object JarvisHudUi {
             val h = b.height().toFloat()
             if (w <= 0f || h <= 0f) return
 
+            val p = AssistantPersona.activePalette
+            val isFriday = AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
+
             val pad = dpF(context, 2.5f)
             val cut = dpF(context, if (isFeatured) 15f else 12f)
             val left = b.left + pad
@@ -718,37 +847,43 @@ object JarvisHudUi {
             path.lineTo(left, top + cut)
             path.close()
 
-            // Outer cyan glow (multi-pass tanpa blur lambat)
-            glowPaint.color = Color.argb(if (isFeatured) 42 else 28, 0, 218, 255)
+            glowPaint.color = Color.argb(if (isFeatured) 42 else 28, p.accentR, p.accentG, p.accentB)
             glowPaint.strokeWidth = dpF(context, if (isFeatured) 6.5f else 4.5f)
             canvas.drawPath(path, glowPaint)
 
-            // Isi kaca gelap
             fillPaint.shader = LinearGradient(
                 left, top, right, bottom,
-                intArrayOf(
-                    Color.argb(232, 6, 21, 36),
-                    Color.argb(226, 9, 28, 48),
-                    Color.argb(236, 4, 15, 27)
-                ),
+                p.cardFillStops,
                 floatArrayOf(0f, 0.5f, 1f),
                 Shader.TileMode.CLAMP
             )
             canvas.drawPath(path, fillPaint)
 
-            // Bingkai utama
-            borderPaint.color = if (isFeatured) Color.argb(230, 88, 236, 255) else Color.argb(175, 42, 198, 238)
+            borderPaint.color = if (isFeatured) {
+                Color.argb(232, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
+            } else {
+                Color.argb(180, p.accentR, p.accentG, p.accentB)
+            }
             borderPaint.strokeWidth = dpF(context, if (isFeatured) 1.5f else 1.15f)
             canvas.drawPath(path, borderPaint)
 
-            // Aksen garis terang di sisi atas & bawah
-            accentPaint.color = Color.argb(if (isFeatured) 220 else 145, 130, 244, 255)
+            // Aksen garis terang atas & bawah
+            accentPaint.color = Color.argb(
+                if (isFeatured) 225 else 150,
+                Color.red(p.accentBright),
+                Color.green(p.accentBright),
+                Color.blue(p.accentBright)
+            )
             accentPaint.strokeWidth = dpF(context, 2f)
             canvas.drawLine(left + cut + dpF(context, 6f), top, left + w * 0.34f, top, accentPaint)
+
+            if (isFriday) {
+                accentPaint.color = Color.argb(if (isFeatured) 190 else 135, p.secondaryR, p.secondaryG, p.secondaryB)
+            }
             canvas.drawLine(right - w * 0.24f, bottom, right - cut - dpF(context, 8f), bottom, accentPaint)
 
-            // Garis miring kecil khas HUD (/////) di kanan bawah
-            accentPaint.color = Color.argb(if (isFeatured) 120 else 80, 0, 224, 255)
+            // Garis miring kecil khas HUD (/////)
+            accentPaint.color = Color.argb(if (isFeatured) 130 else 86, p.accentR, p.accentG, p.accentB)
             accentPaint.strokeWidth = dpF(context, 1.4f)
             val tickStartX = right - cut - dpF(context, 42f)
             val tickY1 = bottom - dpF(context, 4f)
@@ -775,19 +910,19 @@ object JarvisHudUi {
 
     class PillBadgeDrawable(private val context: Context) : Drawable() {
         private val rect = RectF()
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 0, 148, 210)
-        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 1f)
-            color = Color.argb(215, 92, 238, 255)
         }
 
         override fun draw(canvas: Canvas) {
+            val p = AssistantPersona.activePalette
             val pad = dpF(context, 1f)
             rect.set(bounds.left + pad, bounds.top + pad, bounds.right - pad, bounds.bottom - pad)
             val r = rect.height() / 2f
+            fillPaint.color = Color.argb(170, (p.accentR * 0.72f).roundToInt(), (p.accentG * 0.72f).roundToInt(), (p.accentB * 0.72f).roundToInt())
+            borderPaint.color = Color.argb(220, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
             canvas.drawRoundRect(rect, r, r, fillPaint)
             canvas.drawRoundRect(rect, r, r, borderPaint)
         }
@@ -815,39 +950,51 @@ object JarvisHudUi {
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(185, 245, 255)
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
         private val glyphFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(160, 242, 255)
             style = Paint.Style.FILL
         }
         private val triPath = Path()
 
         override fun onDraw(canvas: Canvas) {
+            val p = AssistantPersona.activePalette
+            val isFriday = AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
             val cx = width / 2f
             val cy = height / 2f
             val r = min(width, height) / 2f - dpF(context, 2f)
             if (r <= 0f) return
 
+            val innerBg = if (isFriday) Color.argb(215, 42, 16, 6) else Color.argb(210, 6, 28, 48)
             bgPaint.shader = RadialGradient(
                 cx, cy, r,
-                Color.argb(if (isFeatured) 150 else 105, 0, 185, 255),
-                Color.argb(210, 6, 28, 48),
+                Color.argb(if (isFeatured) 150 else 108, p.accentR, p.accentG, p.accentB),
+                innerBg,
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, r, bgPaint)
 
-            ringPaint.color = Color.argb(if (isFeatured) 220 else 145, 76, 232, 255)
+            ringPaint.color = Color.argb(
+                if (isFeatured) 225 else 155,
+                Color.red(p.accentBright),
+                Color.green(p.accentBright),
+                Color.blue(p.accentBright)
+            )
             ringPaint.strokeWidth = dpF(context, if (isFeatured) 1.8f else 1.3f)
             canvas.drawCircle(cx, cy, r, ringPaint)
 
-            ringPaint.color = Color.argb(95, 190, 248, 255)
-            ringPaint.strokeWidth = dpF(context, 0.9f)
+            ringPaint.color = if (isFriday) {
+                Color.argb(135, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                Color.argb(95, 190, 248, 255)
+            }
+            ringPaint.strokeWidth = dpF(context, 1.0f)
             canvas.drawCircle(cx, cy, r * 0.80f, ringPaint)
 
+            glyphPaint.color = if (isFriday) Color.rgb(255, 224, 192) else Color.rgb(185, 245, 255)
+            glyphFill.color = if (isFriday) Color.rgb(255, 192, 128) else Color.rgb(160, 242, 255)
             glyphPaint.strokeWidth = dpF(context, if (isFeatured) 2.2f else 1.8f)
 
             when (icon) {
@@ -867,6 +1014,18 @@ object JarvisHudUi {
                     triPath.lineTo(cx, cy + si * 0.72f)
                     triPath.close()
                     canvas.drawPath(triPath, glyphFill)
+                }
+                HudIcon.PERSONA -> {
+                    // Ikon cincin ganda + busur teal khas F.R.I.D.A.Y.
+                    val ro = r * 0.52f
+                    val ri = r * 0.30f
+                    glyphPaint.color = Color.rgb(255, 146, 56)
+                    canvas.drawArc(cx - ro, cy - ro, cx + ro, cy + ro, -140f, 120f, false, glyphPaint)
+                    canvas.drawArc(cx - ro, cy - ro, cx + ro, cy + ro, 35f, 130f, false, glyphPaint)
+                    glyphPaint.color = Color.rgb(66, 178, 160)
+                    canvas.drawArc(cx - ro * 0.76f, cy - ro * 0.76f, cx + ro * 0.76f, cy + ro * 0.76f, -110f, 80f, false, glyphPaint)
+                    glyphFill.color = if (isFriday) Color.rgb(255, 240, 224) else p.accentBright
+                    canvas.drawCircle(cx, cy, ri * 0.45f, glyphFill)
                 }
                 HudIcon.SHIELD -> {
                     val s = r * 0.44f
@@ -924,7 +1083,7 @@ object JarvisHudUi {
         }
     }
 
-    // ==================== SAKLAR NEON CYAN ====================
+    // ==================== SAKLAR NEON ====================
 
     class NeonToggleView(context: Context) : View(context) {
         private var checked = false
@@ -988,45 +1147,53 @@ object JarvisHudUi {
         }
 
         override fun onDraw(canvas: Canvas) {
+            val p = AssistantPersona.activePalette
             val w = width.toFloat()
             val h = height.toFloat()
             val inset = dpF(context, 2.5f)
             trackRect.set(inset, inset, w - inset, h - inset)
             val rad = trackRect.height() / 2f
 
-            // Glow luar saat aktif
             if (progress > 0.05f) {
-                haloPaint.color = Color.argb((75 * progress).roundToInt(), 0, 226, 255)
+                haloPaint.color = Color.argb((78 * progress).roundToInt(), p.accentR, p.accentG, p.accentB)
                 haloPaint.style = Paint.Style.STROKE
                 haloPaint.strokeWidth = dpF(context, 4.5f)
                 canvas.drawRoundRect(trackRect, rad, rad, haloPaint)
             }
 
-            // Warna track
             if (progress > 0.02f) {
+                val gain = 0.68f + 0.32f * progress
+                val startColor = Color.rgb(
+                    (Color.red(p.toggleOnStart) * gain).roundToInt().coerceIn(0, 255),
+                    (Color.green(p.toggleOnStart) * gain).roundToInt().coerceIn(0, 255),
+                    (Color.blue(p.toggleOnStart) * gain).roundToInt().coerceIn(0, 255)
+                )
+                val endColor = Color.rgb(
+                    (Color.red(p.toggleOnEnd) * gain).roundToInt().coerceIn(0, 255),
+                    (Color.green(p.toggleOnEnd) * gain).roundToInt().coerceIn(0, 255),
+                    (Color.blue(p.toggleOnEnd) * gain).roundToInt().coerceIn(0, 255)
+                )
                 trackPaint.shader = LinearGradient(
                     trackRect.left, trackRect.centerY(),
                     trackRect.right, trackRect.centerY(),
-                    Color.rgb(0, (105 + 45 * progress).roundToInt(), (165 + 75 * progress).roundToInt()),
-                    Color.rgb((10 * progress).roundToInt(), (160 + 68 * progress).roundToInt(), 255),
+                    startColor, endColor,
                     Shader.TileMode.CLAMP
                 )
             } else {
                 trackPaint.shader = null
-                trackPaint.color = Color.argb(230, 18, 34, 48)
+                trackPaint.color = p.toggleOffTrack
             }
             canvas.drawRoundRect(trackRect, rad, rad, trackPaint)
 
             borderPaint.color = Color.argb(
                 (110 + 115 * progress).roundToInt(),
-                (70 + 60 * progress).roundToInt(),
-                (140 + 100 * progress).roundToInt(),
-                255
+                (Color.red(p.textDim) * (1 - progress) + Color.red(p.accentBright) * progress).roundToInt().coerceIn(0, 255),
+                (Color.green(p.textDim) * (1 - progress) + Color.green(p.accentBright) * progress).roundToInt().coerceIn(0, 255),
+                (Color.blue(p.textDim) * (1 - progress) + Color.blue(p.accentBright) * progress).roundToInt().coerceIn(0, 255)
             )
             borderPaint.strokeWidth = dpF(context, 1.1f)
             canvas.drawRoundRect(trackRect, rad, rad, borderPaint)
 
-            // Knob bulat bercahaya putih-cyan
             val minCx = trackRect.left + rad
             val maxCx = trackRect.right - rad
             val cx = minCx + (maxCx - minCx) * progress
@@ -1037,8 +1204,8 @@ object JarvisHudUi {
                 cx, cy, thumbR * 1.45f,
                 intArrayOf(
                     Color.WHITE,
-                    if (progress > 0.35f) Color.rgb(180, 248, 255) else Color.rgb(165, 192, 210),
-                    if (progress > 0.35f) Color.argb(120, 0, 224, 255) else Color.TRANSPARENT
+                    if (progress > 0.35f) p.toggleThumbMid else Color.rgb(182, 186, 192),
+                    if (progress > 0.35f) Color.argb(128, p.accentR, p.accentG, p.accentB) else Color.TRANSPARENT
                 ),
                 floatArrayOf(0.45f, 0.72f, 1f),
                 Shader.TileMode.CLAMP
@@ -1053,10 +1220,8 @@ object JarvisHudUi {
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dpF(context, 1.2f)
-            color = Color.argb(145, 76, 224, 255)
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(205, 198, 236, 250)
             textAlign = Paint.Align.CENTER
             textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11.5f, resources.displayMetrics)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
@@ -1064,6 +1229,10 @@ object JarvisHudUi {
         }
         private val pathLeft = Path()
         private val pathRight = Path()
+
+        fun refreshTheme() {
+            invalidate()
+        }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             setMeasuredDimension(
@@ -1073,6 +1242,8 @@ object JarvisHudUi {
         }
 
         override fun onDraw(canvas: Canvas) {
+            val p = AssistantPersona.activePalette
+            val isFriday = AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f) return
@@ -1083,6 +1254,7 @@ object JarvisHudUi {
             val halfSpan = (textW / 2f + dpF(context, 18f)).coerceAtMost(w * 0.40f)
             val drop = dpF(context, 10f)
 
+            linePaint.color = Color.argb(150, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
             pathLeft.reset()
             pathLeft.moveTo(0f, midY)
             pathLeft.lineTo(w / 2f - halfSpan - drop, midY)
@@ -1095,11 +1267,14 @@ object JarvisHudUi {
             pathRight.lineTo(w / 2f + halfSpan, lowY)
             canvas.drawPath(pathRight, linePaint)
 
-            // Garis dasar di bawah tulisan watermark
-            linePaint.color = Color.argb(85, 76, 224, 255)
+            linePaint.color = if (isFriday) {
+                Color.argb(145, p.secondaryR, p.secondaryG, p.secondaryB)
+            } else {
+                Color.argb(85, p.accentR, p.accentG, p.accentB)
+            }
             canvas.drawLine(w / 2f - halfSpan, lowY, w / 2f + halfSpan, lowY, linePaint)
-            linePaint.color = Color.argb(145, 76, 224, 255)
 
+            textPaint.color = Color.argb(215, Color.red(p.textWhite), Color.green(p.textWhite), Color.blue(p.textWhite))
             canvas.drawText(text, w / 2f, h * 0.62f, textPaint)
         }
     }
