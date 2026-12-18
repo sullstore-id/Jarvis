@@ -1079,6 +1079,22 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
+        // 0-CALC. Kalkulator Suara, Diskon, Pajak & Split Bill
+        if (isFinal && norm.hasWakeWord && VoiceCalculator.isCalculatorCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (VoiceCalculator.handleVoiceCommand(this, norm.raw) { reply ->
+                    mainHandler.post { speak(reply, enterCommandModeAfter = false) }
+                }
+            ) {
+                return
+            }
+        }
+
         // 0A. Perintah cek baterai langsung
         if (isFinal && norm.hasWakeWord && isBatteryCommand(text)) {
             if (!verifyCurrentVoice(isPartial = false)) return
@@ -2071,6 +2087,13 @@ class JarvisService : Service(), RecognitionListener {
 
         if (isControlPanelCommand(command)) {
             performControlPanelCommand(command, isScreenOff)
+            return
+        }
+
+        if (VoiceCalculator.handleVoiceCommand(this, rawCommand) { reply ->
+                mainHandler.post { speak(reply, enterCommandModeAfter = false) }
+            }
+        ) {
             return
         }
 
