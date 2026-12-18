@@ -536,6 +536,9 @@ class MainActivity : AppCompatActivity() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
         val accessOk = JarvisAccessibilityService.instance != null
+        val locOk = LocationShareManager.hasLocationPermission(this)
+        val secureOk = LocationShareManager.hasWriteSecureSettings(this)
+        val notifListenerOk = NotificationReplyManager.isAccessGranted(this)
         val enabled = prefs.getBoolean("jarvis_enabled", false)
         val runningNow = isJarvisServiceRunning()
 
@@ -581,6 +584,8 @@ class MainActivity : AppCompatActivity() {
             append("Kontak: ${if (contactsOk) "OK" else "Belum"} | ")
             append("Overlay: ${if (overlayOk) "OK" else "Belum"} | ")
             append("Baterai: ${if (batteryOk) "OK" else "Belum"}\n")
+            append("Lokasi: ${if (locOk) "OK" else "Belum"} (Senyap: ${if (secureOk) "OK" else "ADB"}) | ")
+            append("Akses Notif: ${if (notifListenerOk) "AKTIF" else "Belum"}\n")
             append("Aksesibilitas: ${if (accessOk) "AKTIF" else "Belum"} | ")
             append("Voice Lock: $vlStatusText\n")
             append("Dynamic Bar: $dbStatusText | Auto Unlock: $auStatusText\n")
@@ -600,7 +605,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun buildPermissionItems(): List<PermItem> {
-        val list = ArrayList<PermItem>(9)
+        val list = ArrayList<PermItem>(11)
 
         list.add(PermItem("Mikrofon", hasMicPermission()) {
             requestAllRequiredPermissions()
@@ -668,6 +673,21 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         })
+        list.add(
+            PermItem("Lokasi (Kirim Cepat)", LocationShareManager.hasLocationPermission(this)) {
+                permissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            }
+        )
+        list.add(
+            PermItem("Akses Notifikasi (Baca/Balas WA)", NotificationReplyManager.isAccessGranted(this)) {
+                openSafeIntent(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+        )
 
         return list
     }
@@ -713,7 +733,9 @@ class MainActivity : AppCompatActivity() {
     private fun requestAllRequiredPermissions() {
         val perms = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.READ_CONTACTS
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
