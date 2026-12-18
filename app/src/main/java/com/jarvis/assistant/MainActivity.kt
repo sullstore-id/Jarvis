@@ -8,8 +8,6 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,17 +27,25 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import android.graphics.Typeface
 
 class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE) }
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private lateinit var rootBg: JarvisHudUi.HudBackgroundView
+    private lateinit var backBtn: TextView
+    private lateinit var dividerPipe: TextView
+    private lateinit var headerTitle: TextView
+    private lateinit var topBadge: JarvisHudUi.TopBadgeView
     private lateinit var heroBanner: JarvisHudUi.HeroBannerView
     private lateinit var dotsView: JarvisHudUi.DotsIndicatorView
+    private lateinit var footer: JarvisHudUi.FooterWatermarkView
 
     private lateinit var serviceCard: JarvisHudUi.HudCardRefs
     private lateinit var dynamicBarCard: JarvisHudUi.HudCardRefs
+    private lateinit var fridayModeCard: JarvisHudUi.HudCardRefs
     private lateinit var guardCard: JarvisHudUi.HudCardRefs
     private lateinit var voiceLockCard: JarvisHudUi.HudCardRefs
     private lateinit var autoUnlockCard: JarvisHudUi.HudCardRefs
@@ -55,7 +61,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             Toast.makeText(
                 this,
-                "Izin Mikrofon wajib diaktifkan agar Jarvis bisa mendengar!",
+                "Izin Mikrofon wajib diaktifkan agar asisten bisa mendengar!",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -65,14 +71,16 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
+        AssistantPersona.syncActiveTheme(this)
         VoicePrintManager.installCrashLogger(this)
 
+        val p = AssistantPersona.activePalette
         @Suppress("DEPRECATION")
-        window.statusBarColor = Color.rgb(2, 10, 20)
+        window.statusBarColor = p.statusBarColor
         @Suppress("DEPRECATION")
-        window.navigationBarColor = Color.rgb(1, 5, 11)
+        window.navigationBarColor = p.navBarColor
 
-        val root = JarvisHudUi.HudBackgroundView(this)
+        rootBg = JarvisHudUi.HudBackgroundView(this)
 
         val outerCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -100,9 +108,9 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val backBtn = TextView(this).apply {
+        backBtn = TextView(this).apply {
             text = "←"
-            setTextColor(JarvisHudUi.COLOR_TEXT_WHITE)
+            setTextColor(p.textWhite)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             setPadding(
                 JarvisHudUi.dp(this@MainActivity, 4),
@@ -112,15 +120,15 @@ class MainActivity : AppCompatActivity() {
             )
             setOnClickListener { finish() }
         }
-        val dividerPipe = TextView(this).apply {
+        dividerPipe = TextView(this).apply {
             text = "|"
-            setTextColor(Color.argb(120, 120, 225, 255))
+            setTextColor(p.pipeColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             setPadding(0, 0, JarvisHudUi.dp(this@MainActivity, 10), 0)
         }
-        val headerTitle = TextView(this).apply {
-            text = "Jarvis Control"
-            setTextColor(JarvisHudUi.COLOR_TEXT_WHITE)
+        headerTitle = TextView(this).apply {
+            text = AssistantPersona.getControlHeaderTitle(this@MainActivity)
+            setTextColor(p.textWhite)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(
@@ -129,7 +137,7 @@ class MainActivity : AppCompatActivity() {
                 1f
             )
         }
-        val topBadge = JarvisHudUi.TopBadgeView(this, JarvisHudUi.BRAND_TITLE)
+        topBadge = JarvisHudUi.TopBadgeView(this, AssistantPersona.getBrandTitle(this))
 
         header.addView(backBtn)
         header.addView(dividerPipe)
@@ -159,7 +167,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Hero Banner + mini Dynamic Bar + watermark "PROJECT BY SULTHAN"
         heroBanner = JarvisHudUi.HeroBannerView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -181,11 +188,11 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(dotsView)
 
-        // Kartu 1 (Featured): Start / Stop Service Jarvis
+        // Kartu 1 (Featured): Start / Stop Service Asisten
         serviceCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.ARC,
-            title = "Jarvis Assistant",
+            title = "${AssistantPersona.getDisplayName(this)} Assistant",
             subtitle = "Menyalakan asisten suara di background.",
             isFeatured = true,
             withToggle = true
@@ -200,7 +207,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(serviceCard.root)
 
-        // Kartu 2: Saklar Dynamic Bar asli (memanggil setEnabled + preview)
+        // Kartu 2: Saklar Dynamic Bar asli (setEnabled + preview)
         dynamicBarCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.ARC,
@@ -216,7 +223,25 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(dynamicBarCard.root)
 
-        // Kartu 3: Mode Waspada & Perisai Sandi
+        // Kartu 3: Mode F.R.I.D.A.Y. (ubah nama, tema oranye-teal, suara, & wake word)
+        fridayModeCard = JarvisHudUi.createHudCard(
+            context = this,
+            icon = JarvisHudUi.HudIcon.PERSONA,
+            title = "Mode F.R.I.D.A.Y.",
+            subtitle = "Ubah tampilan & panggilan menjadi F.R.I.D.A.Y.",
+            withToggle = true
+        )
+        fridayModeCard.toggleView?.onUserToggle = { enableFriday ->
+            applyFridayModeToggle(enableFriday)
+        }
+        fridayModeCard.root.setOnClickListener {
+            val next = !(fridayModeCard.toggleView?.isChecked() ?: false)
+            fridayModeCard.toggleView?.setChecked(next, animate = true)
+            applyFridayModeToggle(next)
+        }
+        content.addView(fridayModeCard.root)
+
+        // Kartu 4: Mode Waspada & Perisai Sandi
         guardCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.SHIELD,
@@ -240,7 +265,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(guardCard.root)
 
-        // Kartu 4: Voice Lock Pemilik
+        // Kartu 5: Voice Lock Pemilik
         voiceLockCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.VOICE,
@@ -252,7 +277,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(voiceLockCard.root)
 
-        // Kartu 5: Auto Unlock Layar
+        // Kartu 6: Auto Unlock Layar
         autoUnlockCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.UNLOCK,
@@ -264,7 +289,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(autoUnlockCard.root)
 
-        // Kartu 6: Auto Clicker Telepon & VC WhatsApp
+        // Kartu 7: Auto Clicker Telepon & VC WhatsApp
         waCallCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.PHONE,
@@ -276,7 +301,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(waCallCard.root)
 
-        // Kartu 7: Izin Sistem & Diagnostik Lengkap
+        // Kartu 8: Izin Sistem & Diagnostik Lengkap
         permissionCard = JarvisHudUi.createHudCard(
             context = this,
             icon = JarvisHudUi.HudIcon.PERMISSIONS,
@@ -293,17 +318,20 @@ class MainActivity : AppCompatActivity() {
         outerCol.addView(scroll)
 
         // ==================== FOOTER WATERMARK ====================
-        val footer = JarvisHudUi.FooterWatermarkView(this, JarvisHudUi.CREATOR_WATERMARK)
+        footer = JarvisHudUi.FooterWatermarkView(this, JarvisHudUi.CREATOR_WATERMARK)
         outerCol.addView(footer)
 
-        root.addView(outerCol)
-        setContentView(root)
+        rootBg.addView(outerCol)
+        setContentView(rootBg)
 
         updateStatusText()
     }
 
     override fun onResume() {
         super.onResume()
+        AssistantPersona.syncActiveTheme(this)
+        applyPersonaThemeNow()
+
         if (VoicePrintManager.isRestartPending(this) &&
             prefs.getBoolean("jarvis_enabled", false) &&
             hasMicPermission() &&
@@ -325,9 +353,68 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    // ==================== SWITCH MODE F.R.I.D.A.Y. ====================
+
+    private fun applyFridayModeToggle(enableFriday: Boolean) {
+        AssistantPersona.setFriday(this, enableFriday)
+        applyPersonaThemeNow()
+        updateStatusText()
+
+        if (isJarvisServiceRunning()) {
+            try {
+                val refreshIntent = Intent(this, JarvisService::class.java).apply {
+                    action = JarvisService.ACTION_REFRESH_PERSONA
+                }
+                ContextCompat.startForegroundService(this, refreshIntent)
+            } catch (_: Exception) {
+            }
+        }
+
+        val toastText = if (enableFriday) {
+            "Mode F.R.I.D.A.Y. aktif! Panggil 'Halo Friday'."
+        } else {
+            "Kembali ke Mode J.A.R.V.I.S.! Panggil 'Halo Jarvis'."
+        }
+        Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applyPersonaThemeNow() {
+        val p = AssistantPersona.activePalette
+        @Suppress("DEPRECATION")
+        window.statusBarColor = p.statusBarColor
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = p.navBarColor
+
+        backBtn.setTextColor(p.textWhite)
+        dividerPipe.setTextColor(p.pipeColor)
+        headerTitle.text = AssistantPersona.getControlHeaderTitle(this)
+        headerTitle.setTextColor(p.textWhite)
+        topBadge.setLabel(AssistantPersona.getBrandTitle(this))
+        topBadge.refreshTheme()
+
+        rootBg.refreshTheme()
+        dotsView.refreshTheme()
+        footer.refreshTheme()
+
+        val allCards = listOf(
+            serviceCard,
+            dynamicBarCard,
+            fridayModeCard,
+            guardCard,
+            voiceLockCard,
+            autoUnlockCard,
+            waCallCard,
+            permissionCard
+        )
+        for (card in allCards) {
+            JarvisHudUi.applyCardTheme(this, card)
+        }
+    }
+
     // ==================== KONTROL SERVICE & DYNAMIC BAR ====================
 
     private fun toggleJarvisService(wantOn: Boolean) {
+        val name = AssistantPersona.getDisplayName(this)
         if (wantOn) {
             if (!hasMicPermission()) {
                 serviceCard.toggleView?.setChecked(false, animate = true)
@@ -343,7 +430,7 @@ class MainActivity : AppCompatActivity() {
                 serviceCard.toggleView?.setChecked(false, animate = true)
                 Toast.makeText(
                     this,
-                    "Aktifkan izin 'Tampil di atas aplikasi lain' untuk Jarvis!",
+                    "Aktifkan izin 'Tampil di atas aplikasi lain' untuk $name!",
                     Toast.LENGTH_LONG
                 ).show()
                 openOverlaySettings()
@@ -363,17 +450,18 @@ class MainActivity : AppCompatActivity() {
                 stopService(Intent(this, JarvisService::class.java))
             } catch (_: Exception) {
             }
-            Toast.makeText(this, "Jarvis dimatikan.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "$name dimatikan.", Toast.LENGTH_SHORT).show()
         }
         updateStatusText()
     }
 
     private fun startJarvisServiceSafe(showToast: Boolean) {
+        val name = AssistantPersona.getDisplayName(this)
         try {
             val serviceIntent = Intent(this, JarvisService::class.java)
             ContextCompat.startForegroundService(this, serviceIntent)
             if (showToast) {
-                Toast.makeText(this, "Jarvis aktif di background!", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "$name aktif di background!", Toast.LENGTH_LONG).show()
             }
         } catch (e: Exception) {
             val msg = "Start gagal: ${e.javaClass.simpleName}: ${e.message}"
@@ -426,17 +514,23 @@ class MainActivity : AppCompatActivity() {
     // ==================== STATUS & DIAGNOSTIK ====================
 
     private fun updateStatusText() {
+        val isFriday = AssistantPersona.isFriday(this)
+        val displayName = AssistantPersona.getDisplayName(this)
+        val brandTitle = AssistantPersona.getBrandTitle(this)
+        val wakeHint = AssistantPersona.getWakeHint(this)
+
         val micOk = hasMicPermission()
         val overlayOk = Settings.canDrawOverlays(this)
         val accessOk = JarvisAccessibilityService.instance != null
         val enabled = prefs.getBoolean("jarvis_enabled", false)
         val runningNow = isJarvisServiceRunning()
 
+        serviceCard.titleView.text = "$displayName Assistant"
         serviceCard.toggleView?.setChecked(enabled && (runningNow || micOk), animate = false)
         serviceCard.subtitleView.text = when {
-            enabled && runningNow -> "Aktif mendengarkan 'Jarvis bangun' / 'Halo Jarvis'."
+            enabled && runningNow -> "Aktif mendengarkan $wakeHint."
             enabled -> "Status aktif tersimpan, tapi service belum terdeteksi jalan."
-            else -> "Nonaktif. Geser saklar untuk menghidupkan Jarvis."
+            else -> "Nonaktif. Geser saklar untuk menghidupkan $displayName."
         }
 
         val dbEnabled = DynamicBarController.isEnabled(this)
@@ -445,6 +539,13 @@ class MainActivity : AppCompatActivity() {
             "AKTIF • Tap kartu untuk tes animasi Dynamic Bar"
         } else {
             "Nonaktif • Geser saklar ke ON agar bar muncul!"
+        }
+
+        fridayModeCard.toggleView?.setChecked(isFriday, animate = false)
+        fridayModeCard.subtitleView.text = if (isFriday) {
+            "AKTIF • Panggilan: $wakeHint (tema oranye-teal)"
+        } else {
+            "Nonaktif • Geser untuk ubah ke F.R.I.D.A.Y."
         }
 
         val guardOn = GuardModeManager.isEnabled(this)
@@ -506,7 +607,7 @@ class MainActivity : AppCompatActivity() {
 
         val slides = listOf(
             JarvisHudUi.HeroSlideData(
-                title = JarvisHudUi.BRAND_TITLE,
+                title = brandTitle,
                 subtitle = JarvisHudUi.CREATOR_WATERMARK,
                 statusLine = statusLine
             ),
@@ -578,6 +679,7 @@ class MainActivity : AppCompatActivity() {
         val lastCrash = VoicePrintManager.getLastCrash(this)
 
         return buildString {
+            append("Mode Asisten: ${AssistantPersona.getBrandTitle(this@MainActivity)}\n")
             append(if (enabled) "Status Service: AKTIF DI BACKGROUND" else "Status Service: NONAKTIF")
             append(if (runningNow) " (Berjalan)\n" else " (Tidak terdeteksi)\n")
             append("Mic: ${if (micOk) "OK" else "Belum"} | ")
@@ -706,7 +808,7 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("Diagnostik") { _, _ ->
                 AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("Status Diagnostik Jarvis")
+                    .setTitle("Status Diagnostik ${AssistantPersona.getDisplayName(this)}")
                     .setMessage(buildDiagnosticText())
                     .setPositiveButton("Tes Dynamic Bar") { _, _ ->
                         runDynamicBarPreview()
@@ -754,7 +856,7 @@ class MainActivity : AppCompatActivity() {
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
             Toast.makeText(
                 this,
-                "Pilih 'Izinkan' agar Jarvis tidak dimatikan sistem di background",
+                "Pilih 'Izinkan' agar asisten tidak dimatikan sistem di background",
                 Toast.LENGTH_LONG
             ).show()
             openSafeIntent(
