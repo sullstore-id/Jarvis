@@ -119,6 +119,8 @@ class JarvisService : Service(), RecognitionListener {
         private val CTRL_WORD_ON_REGEX = Regex("""\bon\b""")
         private val CTRL_WORD_OFF_REGEX = Regex("""\boff\b""")
         private val MULTI_SPACE_REGEX = Regex("""\s+""")
+        private val FINDER_VERB_REGEX = Regex("""\b(cari|dimana|di mana|mana|panggil|bunyikan|hilang|ping)\b""")
+        private val FINDER_STOP_REGEX = Regex("""\b(stop|berhenti|matikan|diam|ketemu|cukup|udah|sudah)\b""")
     }
 
     override fun onCreate() {
@@ -129,6 +131,12 @@ class JarvisService : Service(), RecognitionListener {
 
         registerScreenStateReceiver()
         initTextToSpeech()
+        PhoneFinder.setSpeakCallback { teks ->
+            mainHandler.post {
+                speak(teks, enterCommandModeAfter = false)
+            }
+        }
+        PhoneFinder.startListener(this)
         isServiceInitialized = true
         mainHandler.post {
             configureVoiceLockAudioMode()
@@ -148,6 +156,12 @@ class JarvisService : Service(), RecognitionListener {
         } else {
             applyTtsVoiceSettings()
         }
+        PhoneFinder.setSpeakCallback { teks ->
+            mainHandler.post {
+                speak(teks, enterCommandModeAfter = false)
+            }
+        }
+        PhoneFinder.startListener(this)
 
         if (!isServiceInitialized) {
             isServiceInitialized = true
@@ -594,7 +608,7 @@ class JarvisService : Service(), RecognitionListener {
             action.invoke()
         } else if (isListeningCommand) {
             DynamicBarController.show(this, "Mendengarkan...", DynamicBarController.STATE_LISTENING)
-        } else {
+        } else if (!PhoneFinder.isRunning()) {
             DynamicBarController.hideWithDelay(1800L)
         }
         startListeningSafe(300L)
@@ -729,6 +743,69 @@ class JarvisService : Service(), RecognitionListener {
         mainHandler.postDelayed(startListenRunnable!!, delayMs)
     }
 
+    private fun isFinderStopPhrase(rawText: String): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        return FINDER_STOP_REGEX.containsMatchIn(lower)
+    }
+
+    private fun firstIndexOfAny(text: String, vararg words: String): Int {
+        var best = Int.MAX_VALUE
+        for (w in words) {
+            val idx = text.indexOf(w)
+            if (idx in 0 until best) best = idx
+        }
+        return best
+    }
+
+    private fun isAddressedToOtherPersonaForFinder(rawText: String): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        val hasFindOrStop = FINDER_VERB_REGEX.containsMatchIn(lower) ||
+            FINDER_STOP_REGEX.containsMatchIn(lower)
+        if (!hasFindOrStop) return false
+
+        val mentionsJarvis = lower.contains("jarvis") || lower.contains("jarfiz") || lower.contains("jarpis")
+        val mentionsFriday = lower.contains("friday") || lower.contains("fridey") || lower.contains("fraiday")
+        if (!mentionsJarvis || !mentionsFriday) return false
+
+        val jarvisIdx = firstIndexOfAny(lower, "jarvis", "jarfiz", "jarpis")
+        val fridayIdx = firstIndexOfAny(lower, "friday", "fridey", "fraiday")
+        return when (AssistantPersona.activeMode) {
+            AssistantPersona.Mode.FRIDAY -> jarvisIdx < fridayIdx
+            AssistantPersona.Mode.JARVIS -> fridayIdx < jarvisIdx
+        }
+    }
+
+    private fun shouldInvokePhoneFinder(rawText: String): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        val hasFind = FINDER_VERB_REGEX.containsMatchIn(lower)
+        val hasStop = FINDER_STOP_REGEX.containsMatchIn(lower) && (
+            lower.contains("cari") ||
+                lower.contains("alarm") ||
+                lower.contains("ketemu") ||
+                lower.contains("diam") ||
+                lower.contains("matikan")
+            )
+        if (!hasFind && !hasStop) return false
+
+        if (lower.contains("terjemah") || lower.contains("translate") || lower.contains("arti kata")) {
+            return false
+        }
+
+        val mentionsJarvis = lower.contains("jarvis") || lower.contains("jarfiz") || lower.contains("jarpis")
+        val mentionsFriday = lower.contains("friday") || lower.contains("fridey") || lower.contains("fraiday")
+        val mentionsOther = lower.contains("hp satu") ||
+            lower.contains("hp satunya") ||
+            lower.contains("hp kedua") ||
+            lower.contains("hp lain")
+
+        if (mentionsOther) return true
+
+        return when (AssistantPersona.activeMode) {
+            AssistantPersona.Mode.FRIDAY -> mentionsJarvis
+            AssistantPersona.Mode.JARVIS -> mentionsFriday
+        }
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -738,6 +815,18 @@ class JarvisService : Service(), RecognitionListener {
         val text = norm.lower
         val honor = AssistantPersona.getHonorific(this)
         Log.d(TAG, "Terdeteksi [${AssistantPersona.activeMode.id}] (final=$isFinal, wake=${norm.hasWakeWord}): $rawTrimmed")
+
+        // Jika HP ini sedang nyahut dipanggil HP satunya, hentikan langsung saat user bilang "ketemu"/"stop"
+        if (isFinal && PhoneFinder.isRunning() && isFinderStopPhrase(rawTrimmed)) {
+            cancelCommandTimeout()
+            isListeningCommand = false
+            PhoneFinder.stop(this) { teks ->
+                mainHandler.post {
+                    speak(teks, enterCommandModeAfter = false)
+                }
+            }
+            return
+        }
 
         val now = SystemClock.elapsedRealtime()
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
@@ -749,6 +838,29 @@ class JarvisService : Service(), RecognitionListener {
         if (GuardModeManager.isEnabled(this)) {
             handleGuardModeSpokenText(norm.raw, text, norm.hasWakeWord, isFinal, now, isScreenOff, isScreenLockedOrOff)
             return
+        }
+
+        // 0-FINDER. Cari J.A.R.V.I.S. <-> F.R.I.D.A.Y. lintas 2 HP (WAJIB di atas Auto Search Google)
+        if (isFinal) {
+            if (isAddressedToOtherPersonaForFinder(rawTrimmed)) {
+                return
+            }
+            if (shouldInvokePhoneFinder(rawTrimmed)) {
+                if (!verifyCurrentVoice(isPartial = false)) return
+                lastWakeTriggerTime = now
+                cancelCommandTimeout()
+                WhatsAppChatManager.clearPendingPrompt()
+                NotificationReplyManager.clearPendingReply()
+                isListeningCommand = false
+                if (PhoneFinder.handleVoiceCommand(this, rawTrimmed) { teks ->
+                        mainHandler.post {
+                            speak(teks, enterCommandModeAfter = false)
+                        }
+                    }
+                ) {
+                    return
+                }
+            }
         }
 
         // 0-GUARD. Aktifkan Mode Waspada / Buka Pengaturan Mode Waspada langsung
@@ -2061,6 +2173,9 @@ class JarvisService : Service(), RecognitionListener {
         LocationShareManager.cancelAll()
         NotificationReplyManager.clearPendingReply()
         GuardShieldController.onServiceDestroyed()
+        PhoneFinder.stop(this)
+        PhoneFinder.stopListener()
+        PhoneFinder.setSpeakCallback(null)
         cancelPendingLock()
         cancelPendingStartListen()
         cancelCommandTimeout()
