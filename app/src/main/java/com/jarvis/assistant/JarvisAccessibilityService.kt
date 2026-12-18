@@ -291,6 +291,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         instance = this
         overlayController = UnlockOverlayController(this)
         waCallOverlayController = WaCallOverlayController(this)
+        GitHubAutoPasteManager.attachService(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -303,6 +304,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         stopWhatsAppCallSession()
         overlayController?.hide()
         waCallOverlayController?.hide()
+        GitHubAutoPasteManager.detachService(this)
         DynamicBarController.onAccessibilityServiceStopping()
         instance = null
         return super.onUnbind(intent)
@@ -314,6 +316,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         stopWhatsAppCallSession()
         overlayController?.hide()
         waCallOverlayController?.hide()
+        GitHubAutoPasteManager.detachService(this)
         DynamicBarController.onAccessibilityServiceStopping()
         mainHandler.removeCallbacksAndMessages(null)
         instance = null
