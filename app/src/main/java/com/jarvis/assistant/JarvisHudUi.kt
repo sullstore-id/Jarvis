@@ -14,6 +14,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -261,7 +262,6 @@ object JarvisHudUi {
             streakPaint.strokeWidth = dpF(context, 2.2f)
             canvas.drawLine(w * 1.02f, h * 0.79f, w * 0.78f, h * 1.01f, streakPaint)
 
-            // Aksen garis halus teal tipis khusus Mode F.R.I.D.A.Y.
             if (AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY) {
                 streakPaint.color = Color.argb(38, p.secondaryR, p.secondaryG, p.secondaryB)
             } else {
@@ -350,7 +350,13 @@ object JarvisHudUi {
         private var slides: List<HeroSlideData> = listOf(
             HeroSlideData(BRAND_TITLE, CREATOR_WATERMARK, "SYSTEM OFFLINE")
         )
+
         private var spinAngle = 0f
+        private var fridayOuterAngle = 0f
+        private var fridayTickAngle = 0f
+        private var fridayTealAngle = 0f
+        private var fridayPulsePhase = 0f
+        private var lastFrameMs = 0L
         private var spinAnimator: ValueAnimator? = null
 
         var onSlideChanged: ((Int) -> Unit)? = null
@@ -403,6 +409,10 @@ object JarvisHudUi {
             textAlign = Paint.Align.RIGHT
         }
 
+        private fun shouldAnimate(): Boolean {
+            return isSystemOnline || AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
+        }
+
         fun updateState(online: Boolean, guardActive: Boolean, slideList: List<HeroSlideData>) {
             isSystemOnline = online
             isGuardActive = guardActive
@@ -410,7 +420,11 @@ object JarvisHudUi {
                 slides = slideList
                 if (slideIndex >= slides.size) slideIndex = 0
             }
-            if (online) startSpin() else stopSpin()
+            if (shouldAnimate() && windowVisibility == View.VISIBLE) {
+                startSpin()
+            } else {
+                stopSpin()
+            }
             invalidate()
         }
 
@@ -418,12 +432,23 @@ object JarvisHudUi {
 
         private fun startSpin() {
             if (spinAnimator?.isRunning == true) return
+            lastFrameMs = SystemClock.uptimeMillis()
             spinAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
                 duration = 2600L
                 repeatCount = ValueAnimator.INFINITE
                 interpolator = LinearInterpolator()
                 addUpdateListener {
+                    val now = SystemClock.uptimeMillis()
+                    val dt = (now - lastFrameMs).coerceIn(0L, 100L)
+                    lastFrameMs = now
+
                     spinAngle = it.animatedValue as Float
+                    // Putaran kontinu tanpa loncat saat repeat
+                    val speedBoost = if (isSystemOnline) 1.35f else 0.85f
+                    fridayOuterAngle = (fridayOuterAngle + dt * 0.024f * speedBoost) % 360f
+                    fridayTickAngle = (fridayTickAngle - dt * 0.016f * speedBoost + 360f) % 360f
+                    fridayTealAngle = (fridayTealAngle + dt * 0.038f * speedBoost) % 360f
+                    fridayPulsePhase = (fridayPulsePhase + dt * 0.0042f) % (Math.PI.toFloat() * 2f)
                     invalidate()
                 }
                 start()
@@ -437,7 +462,16 @@ object JarvisHudUi {
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            if (isSystemOnline) startSpin()
+            if (shouldAnimate()) startSpin()
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility == View.VISIBLE) {
+                if (shouldAnimate()) startSpin()
+            } else {
+                stopSpin()
+            }
         }
 
         override fun onDetachedFromWindow() {
@@ -515,7 +549,6 @@ object JarvisHudUi {
             )
             canvas.drawRect(outerRect, bgPaint)
 
-            // Cahaya radial kanan & atas
             sheenPaint.shader = RadialGradient(
                 w * 0.78f, h * 0.48f, w * 0.45f,
                 Color.argb(100, p.accentR, p.accentG, p.accentB),
@@ -554,7 +587,8 @@ object JarvisHudUi {
 
             // Ornamen kanan sesuai persona aktif
             if (isFriday) {
-                drawFridayRingAccent(canvas, w * 0.78f, h * 0.55f, min(w * 0.19f, h * 0.36f))
+                // Sedikit lebih kecil & naik agar tidak bertabrakan dengan teks hint bawah
+                drawFridayRingAccent(canvas, w * 0.78f, h * 0.49f, min(w * 0.17f, h * 0.295f))
             } else {
                 drawJarvisWireframeAccent(canvas, w * 0.77f, h * 0.56f, min(w * 0.19f, h * 0.40f))
             }
@@ -607,7 +641,7 @@ object JarvisHudUi {
                 180f, 180f, false, iconPaint
             )
 
-            // Cincin arc berputar kanan di Mini Dynamic Bar
+            // Cincin arc berputar kanan di Mini Dynamic Bar (hanya menyala/berputar saat online)
             val miniCx = pillRect.right - dpF(context, 19f)
             val miniCy = pillRect.centerY()
             val miniR = dpF(context, 9.5f)
@@ -621,7 +655,8 @@ object JarvisHudUi {
             canvas.drawCircle(miniCx, miniCy, miniR, decoLinePaint)
             decoLinePaint.color = if (isSystemOnline) p.accentBright else Color.rgb(122, 128, 134)
             decoLinePaint.strokeWidth = dpF(context, 2.6f)
-            canvas.drawArc(ringRect, spinAngle - 90f, 235f, false, decoLinePaint)
+            val miniArcStart = if (isSystemOnline) spinAngle - 90f else -90f
+            canvas.drawArc(ringRect, miniArcStart, 235f, false, decoLinePaint)
             dotPaint.color = if (isSystemOnline) p.accentBright else Color.rgb(122, 128, 134)
             canvas.drawCircle(miniCx, miniCy, dpF(context, 2.4f), dotPaint)
 
@@ -636,7 +671,6 @@ object JarvisHudUi {
             val titleY = outerRect.top + h * 0.45f
             canvas.drawText(cur.title, textX, titleY, titlePaint)
 
-            // Watermark tepat di bawah nama besar
             watermarkPaint.color = p.accentBright
             watermarkPaint.textSize = if (slideIndex == 0) {
                 (w * 0.035f).coerceIn(dpF(context, 11f), dpF(context, 13.5f))
@@ -646,7 +680,6 @@ object JarvisHudUi {
             val subY = titleY + dpF(context, 22f)
             canvas.drawText(cur.subtitle, textX, subY, watermarkPaint)
 
-            // Garis pemisah tipis + indikator status live
             val lineY = subY + dpF(context, 12f)
             decoLinePaint.color = if (isFriday) {
                 Color.argb(135, p.secondaryR, p.secondaryG, p.secondaryB)
@@ -674,7 +707,7 @@ object JarvisHudUi {
             canvas.drawText(
                 "Tap bar atas: tes • Tap kartu: info",
                 outerRect.right - dpF(context, 18f),
-                outerRect.bottom - dpF(context, 13f),
+                outerRect.bottom - dpF(context, 12f),
                 hintPaint
             )
         }
@@ -710,32 +743,45 @@ object JarvisHudUi {
             canvas.drawArc(cx - arcR, cy - arcR, cx + arcR, cy + arcR, 140f, 75f, false, decoLinePaint)
         }
 
-        // Cincin bergerigi oranye + busur teal khas F.R.I.D.A.Y.
+        // Cincin dial F.R.I.D.A.Y. berputar mulus (multi-layer + denyut inti)
         private fun drawFridayRingAccent(canvas: Canvas, cx: Float, cy: Float, r: Float) {
             val p = AssistantPersona.activePalette
+            val pulse = 0.5f + 0.5f * sin(fridayPulsePhase.toDouble()).toFloat()
+            val onlineBoost = if (isSystemOnline) 1f else 0.78f
 
-            // Lingkaran luar oranye tebal terpotong
             decoLinePaint.strokeCap = Paint.Cap.BUTT
-            decoLinePaint.color = Color.argb(175, p.accentR, p.accentG, p.accentB)
-            decoLinePaint.strokeWidth = dpF(context, 2.8f)
+
+            // Cincin luar oranye terpotong (berputar pelan)
             val rOuter = r * 1.18f
+            decoLinePaint.color = Color.argb((185 * onlineBoost).roundToInt(), p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 2.6f)
             canvas.drawCircle(cx, cy, rOuter, decoLinePaint)
 
-            // Segmen blok oranye miring di kiri atas & kanan bawah
-            decoLinePaint.color = Color.argb(140, p.accentR, p.accentG, p.accentB)
-            decoLinePaint.strokeWidth = dpF(context, 7.5f)
+            // Segmen blok oranye tebal berputar searah jarum jam
             val rSeg = r * 1.02f
-            canvas.drawArc(cx - rSeg, cy - rSeg, cx + rSeg, cy + rSeg, 145f, 68f, false, decoLinePaint)
-            canvas.drawArc(cx - rSeg, cy - rSeg, cx + rSeg, cy + rSeg, -28f, 128f, false, decoLinePaint)
+            decoLinePaint.color = Color.argb(((135 + 45 * pulse) * onlineBoost).roundToInt(), p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 7f)
+            canvas.drawArc(
+                cx - rSeg, cy - rSeg, cx + rSeg, cy + rSeg,
+                145f + fridayOuterAngle, 68f, false, decoLinePaint
+            )
+            canvas.drawArc(
+                cx - rSeg, cy - rSeg, cx + rSeg, cy + rSeg,
+                -28f + fridayOuterAngle, 128f, false, decoLinePaint
+            )
 
-            // Garis-garis radial halus (seperti dial referensi F.R.I.D.A.Y.)
-            decoLinePaint.color = Color.argb(145, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
-            decoLinePaint.strokeWidth = dpF(context, 1.4f)
+            // 24 garis tick radial berputar berlawanan arah
+            decoLinePaint.color = Color.argb(
+                ((140 + 55 * pulse) * onlineBoost).roundToInt(),
+                Color.red(p.accentBright),
+                Color.green(p.accentBright),
+                Color.blue(p.accentBright)
+            )
+            decoLinePaint.strokeWidth = dpF(context, 1.35f)
             val tickIn = r * 0.80f
             val tickOut = r * 0.94f
             for (i in 0 until 24) {
-                val deg = i * 15.0 + (spinAngle * 0.15)
-                val rad = Math.toRadians(deg)
+                val rad = Math.toRadians(i * 15.0 + fridayTickAngle)
                 canvas.drawLine(
                     cx + (cos(rad) * tickIn).toFloat(),
                     cy + (sin(rad) * tickIn).toFloat(),
@@ -745,21 +791,35 @@ object JarvisHudUi {
                 )
             }
 
-            // Busur teal khas cincin dalam foto F.R.I.D.A.Y.
-            decoLinePaint.color = Color.argb(195, p.secondaryR, p.secondaryG, p.secondaryB)
-            decoLinePaint.strokeWidth = dpF(context, 3.2f)
+            // Busur aksen teal berputar lebih cepat
             val rTeal = r * 0.72f
-            canvas.drawArc(cx - rTeal, cy - rTeal, cx + rTeal, cy + rTeal, -125f, 92f, false, decoLinePaint)
-            canvas.drawArc(cx - rTeal, cy - rTeal, cx + rTeal, cy + rTeal, 152f, 28f, false, decoLinePaint)
+            decoLinePaint.color = Color.argb(((185 + 50 * pulse) * onlineBoost).roundToInt(), p.secondaryR, p.secondaryG, p.secondaryB)
+            decoLinePaint.strokeWidth = dpF(context, 3f)
+            canvas.drawArc(
+                cx - rTeal, cy - rTeal, cx + rTeal, cy + rTeal,
+                -125f + fridayTealAngle, 92f, false, decoLinePaint
+            )
+            canvas.drawArc(
+                cx - rTeal, cy - rTeal, cx + rTeal, cy + rTeal,
+                152f + fridayTealAngle, 28f, false, decoLinePaint
+            )
 
-            // Cincin inti dalam oranye tipis
-            decoLinePaint.color = Color.argb(215, p.accentR, p.accentG, p.accentB)
+            // Cincin inti dalam oranye + denyut halus
+            decoLinePaint.color = Color.argb(((195 + 55 * pulse) * onlineBoost).roundToInt(), p.accentR, p.accentG, p.accentB)
             decoLinePaint.strokeWidth = dpF(context, 2.2f)
             canvas.drawCircle(cx, cy, r * 0.56f, decoLinePaint)
 
-            decoLinePaint.color = Color.argb(65, p.accentR, p.accentG, p.accentB)
-            decoLinePaint.strokeWidth = dpF(context, 1f)
-            canvas.drawCircle(cx, cy, r * 0.34f, decoLinePaint)
+            decoLinePaint.color = Color.argb(((70 + 70 * pulse) * onlineBoost).roundToInt(), p.accentR, p.accentG, p.accentB)
+            decoLinePaint.strokeWidth = dpF(context, 1.2f)
+            canvas.drawCircle(cx, cy, r * (0.31f + 0.05f * pulse), decoLinePaint)
+
+            dotPaint.color = Color.argb(
+                ((80 + 100 * pulse) * onlineBoost).roundToInt(),
+                Color.red(p.accentBright),
+                Color.green(p.accentBright),
+                Color.blue(p.accentBright)
+            )
+            canvas.drawCircle(cx, cy, dpF(context, 3.2f + 1.4f * pulse), dotPaint)
 
             decoLinePaint.strokeCap = Paint.Cap.ROUND
         }
@@ -867,7 +927,6 @@ object JarvisHudUi {
             borderPaint.strokeWidth = dpF(context, if (isFeatured) 1.5f else 1.15f)
             canvas.drawPath(path, borderPaint)
 
-            // Aksen garis terang atas & bawah
             accentPaint.color = Color.argb(
                 if (isFeatured) 225 else 150,
                 Color.red(p.accentBright),
@@ -882,7 +941,6 @@ object JarvisHudUi {
             }
             canvas.drawLine(right - w * 0.24f, bottom, right - cut - dpF(context, 8f), bottom, accentPaint)
 
-            // Garis miring kecil khas HUD (/////)
             accentPaint.color = Color.argb(if (isFeatured) 130 else 86, p.accentR, p.accentG, p.accentB)
             accentPaint.strokeWidth = dpF(context, 1.4f)
             val tickStartX = right - cut - dpF(context, 42f)
@@ -921,7 +979,12 @@ object JarvisHudUi {
             val pad = dpF(context, 1f)
             rect.set(bounds.left + pad, bounds.top + pad, bounds.right - pad, bounds.bottom - pad)
             val r = rect.height() / 2f
-            fillPaint.color = Color.argb(170, (p.accentR * 0.72f).roundToInt(), (p.accentG * 0.72f).roundToInt(), (p.accentB * 0.72f).roundToInt())
+            fillPaint.color = Color.argb(
+                170,
+                (p.accentR * 0.72f).roundToInt(),
+                (p.accentG * 0.72f).roundToInt(),
+                (p.accentB * 0.72f).roundToInt()
+            )
             borderPaint.color = Color.argb(220, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
             canvas.drawRoundRect(rect, r, r, fillPaint)
             canvas.drawRoundRect(rect, r, r, borderPaint)
@@ -1016,7 +1079,6 @@ object JarvisHudUi {
                     canvas.drawPath(triPath, glyphFill)
                 }
                 HudIcon.PERSONA -> {
-                    // Ikon cincin ganda + busur teal khas F.R.I.D.A.Y.
                     val ro = r * 0.52f
                     val ri = r * 0.30f
                     glyphPaint.color = Color.rgb(255, 146, 56)
