@@ -48,8 +48,9 @@ object DynamicBarController {
     private var attachedWindowManager: WindowManager? = null
     private var pendingHideRunnable: Runnable? = null
 
+    // Dipakai juga oleh DynamicBarView.kt lama agar tidak error compile
     @Volatile
-    private var targetAudioLevel = 0f
+    var currentAudioLevel: Float = 0f
 
     @Volatile
     private var currentState = STATE_IDLE
@@ -83,7 +84,7 @@ object DynamicBarController {
             isPreviewMode = true
             currentState = STATE_LISTENING
             currentSubtitle = "Mendengarkan..."
-            targetAudioLevel = 0.58f
+            currentAudioLevel = 0.58f
             showInternal(appCtx)
             scheduleHide(3200L)
         }
@@ -113,7 +114,7 @@ object DynamicBarController {
 
     fun updateAudioLevel(level: Float) {
         if (isPreviewMode) return
-        targetAudioLevel = level.coerceIn(0f, 1f)
+        currentAudioLevel = level.coerceIn(0f, 1f)
     }
 
     fun hideWithDelay(delayMs: Long) {
@@ -142,9 +143,27 @@ object DynamicBarController {
             cancelPendingHide()
             isPreviewMode = false
             currentState = STATE_IDLE
-            targetAudioLevel = 0f
+            currentAudioLevel = 0f
             detachView()
         }
+    }
+
+    // Dipanggil oleh JarvisAccessibilityService.kt saat service berhenti
+    fun onAccessibilityServiceStopping() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cancelPendingHide()
+            isPreviewMode = false
+            currentState = STATE_IDLE
+            currentAudioLevel = 0f
+            detachView()
+        } else {
+            hideImmediate()
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun onAccessibilityServiceStopping(context: Context) {
+        onAccessibilityServiceStopping()
     }
 
     private fun cancelPendingHide() {
@@ -158,7 +177,7 @@ object DynamicBarController {
             pendingHideRunnable = null
             isPreviewMode = false
             currentState = STATE_IDLE
-            targetAudioLevel = 0f
+            currentAudioLevel = 0f
             hide()
         }
         pendingHideRunnable = runnable
@@ -358,7 +377,7 @@ object DynamicBarController {
                     val goal = when {
                         isPreviewMode -> 0.48f + 0.24f * sin(wavePhase * 0.7f)
                         currentState == STATE_SPEAKING -> 0.56f + 0.26f * abs(sin(wavePhase * 0.85f))
-                        else -> targetAudioLevel
+                        else -> currentAudioLevel
                     }
                     displayAudioLevel += (goal - displayAudioLevel) * 0.24f
                     invalidate()
@@ -477,7 +496,7 @@ object DynamicBarController {
 
             rebuildShadersIfNeeded(width, height, leftCx, rightCx, cy, ringR, mode)
 
-            // 1. Panel jembatan tengah (di belakang dua lingkaran kiri & kanan)
+            // 1. Panel jembatan tengah
             val panelLeft = leftCx + ringR * 0.35f
             val panelRight = rightCx - ringR * 0.35f
             val panelHalfH = ringR * 0.78f
@@ -495,7 +514,6 @@ object DynamicBarController {
             panelPath.lineTo(panelLeft, panelBottom - cut)
             panelPath.close()
 
-            // Glow luar panel tengah
             glowPaint.color = Color.argb(46, p.accentR, p.accentG, p.accentB)
             glowPaint.strokeWidth = dpF(context, 8f)
             canvas.drawPath(panelPath, glowPaint)
@@ -504,16 +522,13 @@ object DynamicBarController {
             glowPaint.strokeWidth = dpF(context, 3.2f)
             canvas.drawPath(panelPath, glowPaint)
 
-            // Isi panel tengah
             fillPaint.shader = panelShader
             canvas.drawPath(panelPath, fillPaint)
 
-            // Bingkai utama panel tengah
             strokePaint.color = Color.argb(235, brR, brG, brB)
             strokePaint.strokeWidth = dpF(context, 1.5f)
             canvas.drawPath(panelPath, strokePaint)
 
-            // Aksen garis dalam halus (teal di Mode F.R.I.D.A.Y.)
             val inset = dpF(context, 3.5f)
             strokePaint.color = if (isFriday) {
                 Color.argb(145, p.secondaryR, p.secondaryG, p.secondaryB)
@@ -524,7 +539,6 @@ object DynamicBarController {
             canvas.drawLine(panelLeft + dpF(context, 24f), panelTop + inset, panelRight - dpF(context, 24f), panelTop + inset, strokePaint)
             canvas.drawLine(panelLeft + dpF(context, 24f), panelBottom - inset, panelRight - dpF(context, 24f), panelBottom - inset, strokePaint)
 
-            // Ornamen garis miring (/////) kanan atas & kiri bawah
             strokePaint.color = Color.argb(185, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 1.4f)
             val topTickStart = panelRight - dpF(context, 52f)
@@ -538,7 +552,7 @@ object DynamicBarController {
                 canvas.drawLine(tx, panelBottom + dpF(context, 5f), tx + dpF(context, 3f), panelBottom + dpF(context, 0.5f), strokePaint)
             }
 
-            // 2. Area tengah: judul, subteks, dan equalizer titik
+            // 2. Judul, subteks, dan equalizer titik
             val contentLeft = leftCx + ringR + dpF(context, 12f)
             val contentRight = rightCx - ringR - dpF(context, 10f)
             val contentW = (contentRight - contentLeft).coerceAtLeast(dpF(context, 60f))
@@ -563,7 +577,6 @@ object DynamicBarController {
             ).toString()
             canvas.drawText(ellipsized, contentLeft, cy + dpF(context, 13.5f), subPaint)
 
-            // Equalizer titik/bar
             val step = eqWidth / (eqCount - 1).coerceAtLeast(1)
             val barHalfW = dpF(context, 1.35f)
             val maxBarHalfH = panelHalfH * 0.46f
@@ -625,7 +638,6 @@ object DynamicBarController {
             strokePaint.strokeWidth = dpF(context, 1.8f)
             canvas.drawCircle(cx, cy, r, strokePaint)
 
-            // Segmen busur tipis di sisi luar
             strokePaint.strokeCap = Paint.Cap.BUTT
             strokePaint.color = Color.argb(130, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 1.6f)
@@ -647,7 +659,6 @@ object DynamicBarController {
             val brG = Color.green(p.accentBright)
             val brB = Color.blue(p.accentBright)
 
-            // Siluet helm luar
             helmPath.reset()
             helmPath.moveTo(cx - r * 0.54f, cy - r * 0.72f)
             helmPath.lineTo(cx, cy - r * 0.90f)
@@ -664,7 +675,6 @@ object DynamicBarController {
             strokePaint.strokeWidth = dpF(context, 1.45f)
             canvas.drawPath(helmPath, strokePaint)
 
-            // Garis pelindung dahi & pipi
             strokePaint.color = Color.argb(175, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 1.15f)
             canvas.drawLine(cx - r * 0.24f, cy - r * 0.82f, cx - r * 0.18f, cy - r * 0.36f, strokePaint)
@@ -675,7 +685,6 @@ object DynamicBarController {
             canvas.drawLine(cx + r * 0.54f, cy + r * 0.16f, cx + r * 0.28f, cy + r * 0.44f, strokePaint)
             canvas.drawLine(cx - r * 0.26f, cy + r * 0.58f, cx + r * 0.26f, cy + r * 0.58f, strokePaint)
 
-            // Mata menyala
             dotPaint.color = p.accentBright
             eyePath.reset()
             eyePath.moveTo(cx - r * 0.48f, cy - r * 0.10f)
@@ -694,7 +703,6 @@ object DynamicBarController {
             canvas.drawPath(eyePath, dotPaint)
         }
 
-        // Cincin dial khas F.R.I.D.A.Y. (oranye neon + blok segmen + tick radial + busur teal)
         private fun drawFridayDial(
             canvas: Canvas,
             cx: Float,
@@ -708,12 +716,10 @@ object DynamicBarController {
 
             strokePaint.strokeCap = Paint.Cap.BUTT
 
-            // Cincin luar oranye tipis
             strokePaint.color = Color.argb(215, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 1.4f)
             canvas.drawCircle(cx, cy, r * 0.96f, strokePaint)
 
-            // Segmen balok tebal oranye miring khas dial F.R.I.D.A.Y.
             val rSeg = r * 0.80f
             strokePaint.color = Color.argb(195, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 3.6f)
@@ -721,7 +727,6 @@ object DynamicBarController {
             canvas.drawArc(tempRect, 145f + spinAngle * 0.25f, 70f, false, strokePaint)
             canvas.drawArc(tempRect, -30f + spinAngle * 0.25f, 128f, false, strokePaint)
 
-            // Garis tick radial di sekeliling dial
             strokePaint.color = Color.argb(210, brR, brG, brB)
             strokePaint.strokeWidth = dpF(context, 1.15f)
             val tickIn = r * 0.56f
@@ -737,7 +742,6 @@ object DynamicBarController {
                 )
             }
 
-            // Busur aksen teal kalem di cincin dalam
             val rTeal = r * 0.49f
             strokePaint.color = Color.argb(225, p.secondaryR, p.secondaryG, p.secondaryB)
             strokePaint.strokeWidth = dpF(context, 2.1f)
@@ -745,12 +749,10 @@ object DynamicBarController {
             canvas.drawArc(tempRect, -125f, 92f, false, strokePaint)
             canvas.drawArc(tempRect, 152f, 28f, false, strokePaint)
 
-            // Cincin inti oranye dalam
             strokePaint.color = Color.argb(240, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 1.4f)
             canvas.drawCircle(cx, cy, r * 0.36f, strokePaint)
 
-            // Titik inti bercahaya ikut level suara
             val coreR = r * (0.14f + displayAudioLevel * 0.08f)
             dotPaint.color = Color.argb(250, brR, brG, brB)
             canvas.drawCircle(cx, cy, coreR, dotPaint)
@@ -772,7 +774,6 @@ object DynamicBarController {
 
             strokePaint.strokeCap = Paint.Cap.BUTT
 
-            // Cincin luar putus-putus berputar
             val r1 = r * 0.96f
             strokePaint.color = Color.argb(170, p.accentR, p.accentG, p.accentB)
             strokePaint.strokeWidth = dpF(context, 2f)
@@ -781,7 +782,6 @@ object DynamicBarController {
             canvas.drawArc(tempRect, -spinAngle + 150f, 80f, false, strokePaint)
             canvas.drawArc(tempRect, -spinAngle + 260f, 70f, false, strokePaint)
 
-            // Cincin tengah (teal halus di Mode F.R.I.D.A.Y.)
             val r2 = r * 0.70f
             strokePaint.color = if (isFriday) {
                 Color.argb(200, p.secondaryR, p.secondaryG, p.secondaryB)
@@ -792,12 +792,10 @@ object DynamicBarController {
             tempRect.set(cx - r2, cy - r2, cx + r2, cy + r2)
             canvas.drawArc(tempRect, spinAngle * 1.4f, 220f, false, strokePaint)
 
-            // Cincin tipis dalam
             strokePaint.color = Color.argb(190, brR, brG, brB)
             strokePaint.strokeWidth = dpF(context, 1.1f)
             canvas.drawCircle(cx, cy, r * 0.46f, strokePaint)
 
-            // Inti energi berdenyut sesuai audio
             val pulseR = r * (0.20f + displayAudioLevel * 0.14f)
             dotPaint.color = Color.argb(95, p.accentR, p.accentG, p.accentB)
             canvas.drawCircle(cx, cy, pulseR * 1.55f, dotPaint)
