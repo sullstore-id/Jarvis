@@ -43,6 +43,8 @@ class DynamicBarView(context: Context) : View(context) {
     @Volatile
     private var animActive = false
 
+    private var appliedMode: AssistantPersona.Mode? = null
+
     private var phaseTime = 0f
     private var rotOuter = 0f
     private var rotInner = 0f
@@ -82,6 +84,10 @@ class DynamicBarView(context: Context) : View(context) {
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val leftAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rightAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rightCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val coreDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * density
@@ -154,10 +160,6 @@ class DynamicBarView(context: Context) : View(context) {
     private var cachedSubtitleRaw = ""
     private var cachedSubtitleEllipsized = "Siap tuan."
 
-    private var leftAuraShader: Shader? = null
-    private var rightAuraShader: Shader? = null
-    private var rightCoreShader: Shader? = null
-
     fun setBarState(state: Int) {
         barState = state
         if (animActive) postInvalidateOnAnimation()
@@ -168,6 +170,14 @@ class DynamicBarView(context: Context) : View(context) {
         subtitleText = cleaned
         updateEllipsizedSubtitle()
         if (animActive) postInvalidateOnAnimation()
+    }
+
+    fun refreshTheme() {
+        appliedMode = null
+        if (pillW > 1f && pillH > 1f) {
+            applyThemeIfNeeded(force = true)
+        }
+        if (animActive) postInvalidateOnAnimation() else invalidate()
     }
 
     fun setAnimating(active: Boolean) {
@@ -218,58 +228,143 @@ class DynamicBarView(context: Context) : View(context) {
         titleGlowPaint.textSize = titleSize
         subtitlePaint.textSize = (pillH * 0.165f).coerceIn(9.2f * scaledDensity, 11.2f * scaledDensity)
 
-        fillPaint.shader = LinearGradient(
-            0f, pillTop, 0f, pillBottom,
-            intArrayOf(
-                Color.parseColor("#EE04101F"),
-                Color.parseColor("#F5071628"),
-                Color.parseColor("#F0020812")
-            ),
-            floatArrayOf(0f, 0.48f, 1f),
-            Shader.TileMode.CLAMP
-        )
-
-        sheenPaint.shader = LinearGradient(
-            0f, pillTop, 0f, pillTop + pillH * 0.46f,
-            Color.parseColor("#2B7CE8FF"),
-            Color.TRANSPARENT,
-            Shader.TileMode.CLAMP
-        )
-
-        leftAuraShader = RadialGradient(
-            leftCx, cy, outerR * 0.96f,
-            intArrayOf(Color.parseColor("#5500D0FF"), Color.parseColor("#0000D0FF")),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP
-        )
-
-        rightAuraShader = RadialGradient(
-            rightCx, cy, outerR * 0.96f,
-            intArrayOf(Color.parseColor("#4A00D8FF"), Color.parseColor("#0000D8FF")),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP
-        )
-
-        rightCoreShader = RadialGradient(
-            rightCx, cy, outerR * 0.55f,
-            intArrayOf(
-                Color.parseColor("#EECCFAFF"),
-                Color.parseColor("#9900E0FF"),
-                Color.parseColor("#000077FF")
-            ),
-            floatArrayOf(0f, 0.42f, 1f),
-            Shader.TileMode.CLAMP
-        )
-
         buildHelmetPaths()
         buildHudTrimPath()
+        applyThemeIfNeeded(force = true)
         cachedSubtitleRaw = ""
         updateEllipsizedSubtitle()
     }
 
+    private fun applyThemeIfNeeded(force: Boolean = false) {
+        val mode = AssistantPersona.activeMode
+        if (!force && mode == appliedMode) return
+        if (pillW <= 1f || pillH <= 1f) return
+        appliedMode = mode
+
+        if (mode == AssistantPersona.Mode.FRIDAY) {
+            val p = AssistantPersona.activePalette
+            val aR = p.accentR
+            val aG = p.accentG
+            val aB = p.accentB
+            val brR = Color.red(p.accentBright)
+            val brG = Color.green(p.accentBright)
+            val brB = Color.blue(p.accentBright)
+            val sR = p.secondaryR
+            val sG = p.secondaryG
+            val sB = p.secondaryB
+
+            borderPaint.color = Color.argb(0xFF, aR, aG, aB)
+            flarePaint.color = Color.argb(0xFF, 0xFF, 0xE4, 0xC8)
+            hudLinePaint.color = Color.argb(0xAA, sR, sG, sB)
+            barCorePaint.color = Color.argb(0xFF, 0xFF, 0xE8, 0xC4)
+            hatchPaint.color = Color.argb(0xA8, aR, aG, aB)
+            titleGlowPaint.color = Color.argb(0x66, aR, aG, aB)
+            titlePaint.color = p.textWhite
+            subtitlePaint.color = p.textFeaturedSub
+
+            fillPaint.shader = LinearGradient(
+                0f, pillTop, 0f, pillBottom,
+                intArrayOf(
+                    Color.argb(0xEE, 0x1A, 0x0A, 0x04),
+                    Color.argb(0xF5, 0x24, 0x0E, 0x05),
+                    Color.argb(0xF0, 0x10, 0x05, 0x02)
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            sheenPaint.shader = LinearGradient(
+                0f, pillTop, 0f, pillTop + pillH * 0.46f,
+                Color.argb(0x2B, brR, brG, brB),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+
+            leftAuraPaint.shader = RadialGradient(
+                leftCx, cy, outerR * 0.96f,
+                intArrayOf(Color.argb(0x55, aR, aG, aB), Color.argb(0x00, aR, aG, aB)),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            rightAuraPaint.shader = RadialGradient(
+                rightCx, cy, outerR * 0.96f,
+                intArrayOf(Color.argb(0x4A, aR, aG, aB), Color.argb(0x00, aR, aG, aB)),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            rightCorePaint.shader = RadialGradient(
+                rightCx, cy, outerR * 0.55f,
+                intArrayOf(
+                    Color.argb(0xEE, 0xFF, 0xE8, 0xD2),
+                    Color.argb(0x99, aR, aG, aB),
+                    Color.argb(0x00, aR, (aG * 0.45f).toInt(), 0)
+                ),
+                floatArrayOf(0f, 0.42f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        } else {
+            borderPaint.color = Color.parseColor("#00DCFF")
+            flarePaint.color = Color.parseColor("#CCF6FF")
+            hudLinePaint.color = Color.parseColor("#8800D8FF")
+            barCorePaint.color = Color.parseColor("#B8F9FF")
+            hatchPaint.color = Color.parseColor("#9900B8FF")
+            helmetFillPaint.color = Color.parseColor("#081728")
+            helmetStrokePaint.color = Color.parseColor("#00D4FF")
+            eyePaint.color = Color.parseColor("#D8FCFF")
+            eyeGlowPaint.color = Color.parseColor("#8800D8FF")
+            titleGlowPaint.color = Color.parseColor("#6600E5FF")
+            titlePaint.color = Color.WHITE
+            subtitlePaint.color = Color.parseColor("#AEEAFF")
+
+            fillPaint.shader = LinearGradient(
+                0f, pillTop, 0f, pillBottom,
+                intArrayOf(
+                    Color.parseColor("#EE04101F"),
+                    Color.parseColor("#F5071628"),
+                    Color.parseColor("#F0020812")
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            sheenPaint.shader = LinearGradient(
+                0f, pillTop, 0f, pillTop + pillH * 0.46f,
+                Color.parseColor("#2B7CE8FF"),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+
+            leftAuraPaint.shader = RadialGradient(
+                leftCx, cy, outerR * 0.96f,
+                intArrayOf(Color.parseColor("#5500D0FF"), Color.parseColor("#0000D0FF")),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            rightAuraPaint.shader = RadialGradient(
+                rightCx, cy, outerR * 0.96f,
+                intArrayOf(Color.parseColor("#4A00D8FF"), Color.parseColor("#0000D8FF")),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            rightCorePaint.shader = RadialGradient(
+                rightCx, cy, outerR * 0.55f,
+                intArrayOf(
+                    Color.parseColor("#EECCFAFF"),
+                    Color.parseColor("#9900E0FF"),
+                    Color.parseColor("#000077FF")
+                ),
+                floatArrayOf(0f, 0.42f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+    }
+
     private fun buildHelmetPaths() {
         val u = outerR * 0.78f
-        // Kontur kepala helm futuristik
         helmetOuterPath.reset()
         helmetOuterPath.moveTo(leftCx, cy - 0.90f * u)
         helmetOuterPath.lineTo(leftCx + 0.46f * u, cy - 0.70f * u)
@@ -284,7 +379,6 @@ class DynamicBarView(context: Context) : View(context) {
         helmetOuterPath.lineTo(leftCx - 0.46f * u, cy - 0.70f * u)
         helmetOuterPath.close()
 
-        // Garis pelat wajah dalam
         helmetPlatePath.reset()
         helmetPlatePath.moveTo(leftCx - 0.24f * u, cy - 0.74f * u)
         helmetPlatePath.lineTo(leftCx - 0.14f * u, cy - 0.22f * u)
@@ -299,7 +393,6 @@ class DynamicBarView(context: Context) : View(context) {
         helmetPlatePath.moveTo(leftCx - 0.16f * u, cy + 0.56f * u)
         helmetPlatePath.lineTo(leftCx + 0.16f * u, cy + 0.56f * u)
 
-        // Mata kiri & kanan menyala
         eyeLeftPath.reset()
         eyeLeftPath.moveTo(leftCx - 0.40f * u, cy - 0.10f * u)
         eyeLeftPath.lineTo(leftCx - 0.12f * u, cy - 0.04f * u)
@@ -324,12 +417,10 @@ class DynamicBarView(context: Context) : View(context) {
         val midR = (xL + xR) * 0.72f
 
         hudTrimPath.reset()
-        // Garis aksen atas
         hudTrimPath.moveTo(xL, pillTop + insetY + bevel * 0.45f)
         hudTrimPath.lineTo(midL, pillTop + insetY + bevel * 0.45f)
         hudTrimPath.lineTo(midL + bevel, pillTop + insetY)
         hudTrimPath.lineTo(xR, pillTop + insetY)
-        // Garis aksen bawah
         hudTrimPath.moveTo(xL, pillBottom - insetY)
         hudTrimPath.lineTo(midR - bevel, pillBottom - insetY)
         hudTrimPath.lineTo(midR, pillBottom - insetY - bevel * 0.45f)
@@ -398,24 +489,42 @@ class DynamicBarView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (pillW <= 1f || pillH <= 1f) return
 
+        applyThemeIfNeeded()
+        val isFriday = AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
+        val p = AssistantPersona.activePalette
+
         val nowMs = SystemClock.uptimeMillis()
         val dt = if (lastFrameMs == 0L) 0.016f else ((nowMs - lastFrameMs) / 1000f).coerceIn(0.004f, 0.05f)
         lastFrameMs = nowMs
         stepSimulation(dt)
         updateEllipsizedSubtitle()
 
-        // 1. Pendaran neon cyan berlapis di luar kapsul
-        glowPaint.strokeWidth = 16f * density
-        glowPaint.color = Color.parseColor("#1800A8FF")
-        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+        // 1. Pendaran neon berlapis di luar kapsul
+        if (isFriday) {
+            glowPaint.strokeWidth = 16f * density
+            glowPaint.color = Color.argb(0x18, p.accentR, p.accentG, p.accentB)
+            canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
 
-        glowPaint.strokeWidth = 10f * density
-        glowPaint.color = Color.parseColor("#2A00C8FF")
-        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+            glowPaint.strokeWidth = 10f * density
+            glowPaint.color = Color.argb(0x2A, p.accentR, p.accentG, p.accentB)
+            canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
 
-        glowPaint.strokeWidth = 5.5f * density
-        glowPaint.color = Color.parseColor("#4400E5FF")
-        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+            glowPaint.strokeWidth = 5.5f * density
+            glowPaint.color = Color.argb(0x44, p.accentR, p.accentG, p.accentB)
+            canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+        } else {
+            glowPaint.strokeWidth = 16f * density
+            glowPaint.color = Color.parseColor("#1800A8FF")
+            canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+
+            glowPaint.strokeWidth = 10f * density
+            glowPaint.color = Color.parseColor("#2A00C8FF")
+            canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+
+            glowPaint.strokeWidth = 5.5f * density
+            glowPaint.color = Color.parseColor("#4400E5FF")
+            canvas.drawRoundRect(pillRect, pillRadius, pillRadius, glowPaint)
+        }
 
         // 2. Badan kapsul kaca gelap + kilap atas
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, fillPaint)
@@ -426,17 +535,15 @@ class DynamicBarView(context: Context) : View(context) {
         canvas.drawRect(pillLeft, pillTop, pillRight, pillTop + pillH * 0.46f, sheenPaint)
 
         // Aura lembut di balik lingkaran kiri & kanan
-        leftAuraShader?.let {
-            fillPaint.shader.let { _ -> }
-            val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = leftAuraShader }
-            canvas.drawCircle(leftCx, cy, outerR * 0.96f, auraPaint)
+        if (leftAuraPaint.shader != null) {
+            canvas.drawCircle(leftCx, cy, outerR * 0.96f, leftAuraPaint)
         }
-        rightAuraShader?.let {
-            val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = rightAuraShader }
-            canvas.drawCircle(rightCx, cy, outerR * 0.96f, auraPaint)
+        if (rightAuraPaint.shader != null) {
+            canvas.drawCircle(rightCx, cy, outerR * 0.96f, rightAuraPaint)
         }
 
         // Garis aksen geometris HUD di dalam kapsul
+        hudLinePaint.strokeWidth = 1.1f * density
         canvas.drawPath(hudTrimPath, hudLinePaint)
 
         // Aksen garis miring kecil (top-right & bottom-left)
@@ -453,7 +560,7 @@ class DynamicBarView(context: Context) : View(context) {
         }
         canvas.restore()
 
-        // 3. Garis tepi cyan utama + kilatan putih-biru tajam di bahu kapsul
+        // 3. Garis tepi utama + kilatan tajam di bahu kapsul
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, borderPaint)
         flarePaint.strokeWidth = 2.1f * density
         canvas.drawLine(
@@ -477,38 +584,48 @@ class DynamicBarView(context: Context) : View(context) {
             flarePaint
         )
 
-        // 4. Lingkaran kiri & siluet helm futuristik
-        drawLeftHelmetHub(canvas)
+        // 4. Lingkaran kiri: helm J.A.R.V.I.S. / cincin dial F.R.I.D.A.Y.
+        drawLeftHub(canvas, isFriday, p)
 
         // 5. Pembatas vertikal tipis
+        hudLinePaint.strokeWidth = 1.35f * density
         canvas.drawLine(
             divX, pillTop + pillH * 0.25f,
             divX, pillBottom - pillH * 0.25f,
-            hudLinePaint.apply { strokeWidth = 1.35f * density }
+            hudLinePaint
         )
 
-        // 6. Teks J.A.R.V.I.S. & status dinamis
+        // 6. Teks judul & status dinamis
+        val brandTitle = if (isFriday) "F.R.I.D.A.Y." else "J.A.R.V.I.S."
         val titleY = cy - pillH * 0.05f
         val subY = cy + pillH * 0.22f
-        canvas.drawText("J.A.R.V.I.S.", textStartX, titleY, titleGlowPaint)
-        canvas.drawText("J.A.R.V.I.S.", textStartX, titleY, titlePaint)
+        canvas.drawText(brandTitle, textStartX, titleY, titleGlowPaint)
+        canvas.drawText(brandTitle, textStartX, titleY, titlePaint)
         canvas.drawText(cachedSubtitleEllipsized, textStartX, subY, subtitlePaint)
 
-        // 7. Equalizer gelombang suara cyan (reaktif ke suara!)
-        drawEqualizerBars(canvas)
+        // 7. Equalizer gelombang suara (reaktif ke suara!)
+        drawEqualizerBars(canvas, isFriday)
 
-        // 8. Lingkaran kanan: Arc Core Radar (tanpa ikon telepon!)
-        drawRightCoreHub(canvas)
+        // 8. Lingkaran kanan: Arc Core Radar
+        drawRightCoreHub(canvas, isFriday, p)
 
         if (animActive) {
             postInvalidateOnAnimation()
         }
     }
 
-    private fun drawLeftHelmetHub(canvas: Canvas) {
+    private fun drawLeftHub(
+        canvas: Canvas,
+        isFriday: Boolean,
+        p: AssistantPersona.ThemePalette
+    ) {
         // Cincin luar tetap
         ringPaint.strokeWidth = 2.0f * density
-        ringPaint.color = Color.parseColor("#00DCFF")
+        ringPaint.color = if (isFriday) {
+            Color.argb(0xFF, p.accentR, p.accentG, p.accentB)
+        } else {
+            Color.parseColor("#00DCFF")
+        }
         canvas.drawCircle(leftCx, cy, outerR, ringPaint)
 
         // Segmen cincin berputar
@@ -517,7 +634,11 @@ class DynamicBarView(context: Context) : View(context) {
         canvas.save()
         canvas.rotate(rotOuter, leftCx, cy)
         ringPaint.strokeWidth = 1.5f * density
-        ringPaint.color = Color.parseColor("#9900E5FF")
+        ringPaint.color = if (isFriday) {
+            Color.argb(0xAA, Color.red(p.accentBright), Color.green(p.accentBright), Color.blue(p.accentBright))
+        } else {
+            Color.parseColor("#9900E5FF")
+        }
         canvas.drawArc(arcRect, 0f, 82f, false, ringPaint)
         canvas.drawArc(arcRect, 130f, 65f, false, ringPaint)
         canvas.drawArc(arcRect, 240f, 75f, false, ringPaint)
@@ -528,27 +649,97 @@ class DynamicBarView(context: Context) : View(context) {
         canvas.save()
         canvas.rotate(rotInner, leftCx, cy)
         ringPaint.strokeWidth = 1.0f * density
-        ringPaint.color = Color.parseColor("#6680F0FF")
+        ringPaint.color = if (isFriday) {
+            Color.argb(0x99, p.secondaryR, p.secondaryG, p.secondaryB)
+        } else {
+            Color.parseColor("#6680F0FF")
+        }
         canvas.drawArc(arcRect, 18f, 95f, false, ringPaint)
         canvas.drawArc(arcRect, 180f, 110f, false, ringPaint)
         canvas.restore()
 
-        // Helm berlapis baja futuristik
-        canvas.drawPath(helmetOuterPath, helmetFillPaint)
-        canvas.drawPath(helmetOuterPath, helmetStrokePaint)
-        canvas.drawPath(helmetPlatePath, helmetStrokePaint)
+        if (isFriday) {
+            drawFridayDial(canvas, p)
+        } else {
+            // Helm berlapis baja futuristik asli J.A.R.V.I.S.
+            canvas.drawPath(helmetOuterPath, helmetFillPaint)
+            canvas.drawPath(helmetOuterPath, helmetStrokePaint)
+            canvas.drawPath(helmetPlatePath, helmetStrokePaint)
 
-        // Mata menyala ikut berdenyut sesuai suara
-        val eyeAlpha = (160 + (smoothAudio * 95f).toInt()).coerceIn(150, 255)
-        eyeGlowPaint.alpha = (eyeAlpha * 0.55f).toInt()
-        canvas.drawPath(eyeLeftPath, eyeGlowPaint)
-        canvas.drawPath(eyeRightPath, eyeGlowPaint)
-        eyePaint.alpha = eyeAlpha
-        canvas.drawPath(eyeLeftPath, eyePaint)
-        canvas.drawPath(eyeRightPath, eyePaint)
+            val eyeAlpha = (160 + (smoothAudio * 95f).toInt()).coerceIn(150, 255)
+            eyeGlowPaint.alpha = (eyeAlpha * 0.55f).toInt()
+            canvas.drawPath(eyeLeftPath, eyeGlowPaint)
+            canvas.drawPath(eyeRightPath, eyeGlowPaint)
+            eyePaint.alpha = eyeAlpha
+            canvas.drawPath(eyeLeftPath, eyePaint)
+            canvas.drawPath(eyeRightPath, eyePaint)
+        }
     }
 
-    private fun drawEqualizerBars(canvas: Canvas) {
+    private fun drawFridayDial(canvas: Canvas, p: AssistantPersona.ThemePalette) {
+        val u = outerR * 0.72f
+        val brR = Color.red(p.accentBright)
+        val brG = Color.green(p.accentBright)
+        val brB = Color.blue(p.accentBright)
+
+        ringPaint.strokeCap = Paint.Cap.BUTT
+
+        // Cincin luar oranye tipis
+        ringPaint.strokeWidth = 1.2f * density
+        ringPaint.color = Color.argb(0xD8, p.accentR, p.accentG, p.accentB)
+        canvas.drawCircle(leftCx, cy, u * 0.90f, ringPaint)
+
+        // Segmen balok oranye berputar searah jarum jam
+        val rSeg = u * 0.74f
+        arcRect.set(leftCx - rSeg, cy - rSeg, leftCx + rSeg, cy + rSeg)
+        canvas.save()
+        canvas.rotate(rotOuter * 0.65f, leftCx, cy)
+        ringPaint.strokeWidth = 3.0f * density
+        ringPaint.color = Color.argb(0xD0, p.accentR, p.accentG, p.accentB)
+        canvas.drawArc(arcRect, 145f, 68f, false, ringPaint)
+        canvas.drawArc(arcRect, -28f, 126f, false, ringPaint)
+        canvas.restore()
+
+        // 16 garis tick radial berputar berlawanan arah
+        val tickIn = u * 0.50f
+        val tickOut = u * 0.63f
+        ringPaint.strokeWidth = 1.0f * density
+        ringPaint.color = Color.argb(0xCC, brR, brG, brB)
+        for (i in 0 until 16) {
+            val angleRad = (i * 22.5 + rotInner * 0.45) * PI / 180.0
+            val c = cos(angleRad).toFloat()
+            val s = sin(angleRad).toFloat()
+            canvas.drawLine(
+                leftCx + c * tickIn, cy + s * tickIn,
+                leftCx + c * tickOut, cy + s * tickOut,
+                ringPaint
+            )
+        }
+
+        // Busur aksen teal halus berputar
+        val rTeal = u * 0.42f
+        arcRect.set(leftCx - rTeal, cy - rTeal, leftCx + rTeal, cy + rTeal)
+        canvas.save()
+        canvas.rotate(-rotInner * 0.85f, leftCx, cy)
+        ringPaint.strokeWidth = 1.9f * density
+        ringPaint.color = Color.argb(0xE0, p.secondaryR, p.secondaryG, p.secondaryB)
+        canvas.drawArc(arcRect, -125f, 92f, false, ringPaint)
+        canvas.drawArc(arcRect, 152f, 28f, false, ringPaint)
+        canvas.restore()
+
+        // Cincin inti oranye dalam + titik energi berdenyut sesuai suara
+        ringPaint.strokeWidth = 1.25f * density
+        ringPaint.color = Color.argb(0xEB, p.accentR, p.accentG, p.accentB)
+        canvas.drawCircle(leftCx, cy, u * 0.29f, ringPaint)
+
+        val coreR = u * (0.12f + smoothAudio * 0.08f)
+        coreDotPaint.color = Color.argb((190 + (smoothAudio * 65f).toInt()).coerceIn(180, 255), brR, brG, brB)
+        canvas.drawCircle(leftCx, cy, coreR, coreDotPaint)
+
+        ringPaint.strokeCap = Paint.Cap.ROUND
+    }
+
+    private fun drawEqualizerBars(canvas: Canvas, isFriday: Boolean) {
         val availW = max(24f * density, waveEndX - waveStartX)
         val slotW = availW / numBars
         val barW = max(1.9f * density, slotW * 0.48f)
@@ -565,12 +756,21 @@ class DynamicBarView(context: Context) : View(context) {
 
             val centerProximity = barEnvelope[i]
             val alpha = (95 + (160 * max(centerProximity, lvl))).toInt().coerceIn(80, 255)
-            barPaint.color = Color.argb(
-                alpha,
-                (0 + (lvl * 60)).toInt().coerceIn(0, 255),
-                (175 + (lvl * 75)).toInt().coerceIn(0, 255),
-                255
-            )
+            barPaint.color = if (isFriday) {
+                Color.argb(
+                    alpha,
+                    255,
+                    (108 + (lvl * 80)).toInt().coerceIn(0, 255),
+                    (lvl * 90).toInt().coerceIn(0, 255)
+                )
+            } else {
+                Color.argb(
+                    alpha,
+                    (0 + (lvl * 60)).toInt().coerceIn(0, 255),
+                    (175 + (lvl * 75)).toInt().coerceIn(0, 255),
+                    255
+                )
+            }
             canvas.drawRoundRect(left, top, right, bottom, barW / 2f, barW / 2f, barPaint)
 
             if (lvl > 0.35f) {
@@ -587,10 +787,22 @@ class DynamicBarView(context: Context) : View(context) {
         }
     }
 
-    private fun drawRightCoreHub(canvas: Canvas) {
+    private fun drawRightCoreHub(
+        canvas: Canvas,
+        isFriday: Boolean,
+        p: AssistantPersona.ThemePalette
+    ) {
+        val brR = Color.red(p.accentBright)
+        val brG = Color.green(p.accentBright)
+        val brB = Color.blue(p.accentBright)
+
         // Cincin luar simetris seperti sisi kiri
         ringPaint.strokeWidth = 2.0f * density
-        ringPaint.color = Color.parseColor("#00DCFF")
+        ringPaint.color = if (isFriday) {
+            Color.argb(0xFF, p.accentR, p.accentG, p.accentB)
+        } else {
+            Color.parseColor("#00DCFF")
+        }
         canvas.drawCircle(rightCx, cy, outerR, ringPaint)
 
         // 12 garis tick radar tipis di sekeliling ring
@@ -601,7 +813,11 @@ class DynamicBarView(context: Context) : View(context) {
             val angleRad = (i * 30.0 + rotOuter * 0.25) * PI / 180.0
             val c = cos(angleRad).toFloat()
             val s = sin(angleRad).toFloat()
-            ringPaint.color = if (i % 3 == 0) Color.parseColor("#CC7DF9FF") else Color.parseColor("#5500C8FF")
+            ringPaint.color = if (isFriday) {
+                if (i % 3 == 0) Color.argb(0xCC, brR, brG, brB) else Color.argb(0x66, p.accentR, p.accentG, p.accentB)
+            } else {
+                if (i % 3 == 0) Color.parseColor("#CC7DF9FF") else Color.parseColor("#5500C8FF")
+            }
             canvas.drawLine(
                 rightCx + c * tickR1, cy + s * tickR1,
                 rightCx + c * tickR2, cy + s * tickR2,
@@ -609,46 +825,62 @@ class DynamicBarView(context: Context) : View(context) {
             )
         }
 
-        // Cincin segmen luar berputar (tanpa warna hijau telepon)
+        // Cincin segmen luar berputar
         val rArc1 = outerR * 0.76f
         arcRect.set(rightCx - rArc1, cy - rArc1, rightCx + rArc1, cy + rArc1)
         canvas.save()
         canvas.rotate(rotOuter, rightCx, cy)
         ringPaint.strokeWidth = 2.6f * density
-        ringPaint.color = Color.parseColor("#00E5FF")
-        canvas.drawArc(arcRect, -20f, 70f, false, ringPaint)
-        ringPaint.color = Color.parseColor("#8800A8FF")
-        canvas.drawArc(arcRect, 100f, 55f, false, ringPaint)
-        ringPaint.color = Color.parseColor("#CC80F5FF")
-        canvas.drawArc(arcRect, 205f, 80f, false, ringPaint)
+        if (isFriday) {
+            ringPaint.color = Color.argb(0xFF, p.accentR, p.accentG, p.accentB)
+            canvas.drawArc(arcRect, -20f, 70f, false, ringPaint)
+            ringPaint.color = Color.argb(0x88, p.accentR, (p.accentG * 0.72f).toInt(), 0)
+            canvas.drawArc(arcRect, 100f, 55f, false, ringPaint)
+            ringPaint.color = Color.argb(0xCC, brR, brG, brB)
+            canvas.drawArc(arcRect, 205f, 80f, false, ringPaint)
+        } else {
+            ringPaint.color = Color.parseColor("#00E5FF")
+            canvas.drawArc(arcRect, -20f, 70f, false, ringPaint)
+            ringPaint.color = Color.parseColor("#8800A8FF")
+            canvas.drawArc(arcRect, 100f, 55f, false, ringPaint)
+            ringPaint.color = Color.parseColor("#CC80F5FF")
+            canvas.drawArc(arcRect, 205f, 80f, false, ringPaint)
+        }
         canvas.restore()
 
-        // Cincin dalam berputar berlawanan arah
+        // Cincin dalam berputar berlawanan arah (aksen teal di Mode F.R.I.D.A.Y.)
         val rArc2 = outerR * 0.56f
         arcRect.set(rightCx - rArc2, cy - rArc2, rightCx + rArc2, cy + rArc2)
         canvas.save()
         canvas.rotate(rotInner * 1.2f, rightCx, cy)
         ringPaint.strokeWidth = 1.6f * density
-        ringPaint.color = Color.parseColor("#D8C8FAFF")
+        ringPaint.color = if (isFriday) {
+            Color.argb(0xD8, p.secondaryR, p.secondaryG, p.secondaryB)
+        } else {
+            Color.parseColor("#D8C8FAFF")
+        }
         canvas.drawArc(arcRect, 0f, 110f, false, ringPaint)
         canvas.drawArc(arcRect, 175f, 115f, false, ringPaint)
         canvas.restore()
 
         // Inti energi Arc Core yang membesar-kecil halus mengikuti suara
         val pulseR = outerR * (0.30f + smoothAudio * 0.14f)
-        rightCoreShader?.let {
-            val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = it }
-            canvas.drawCircle(rightCx, cy, outerR * 0.55f, corePaint)
+        if (rightCorePaint.shader != null) {
+            canvas.drawCircle(rightCx, cy, outerR * 0.55f, rightCorePaint)
         }
         ringPaint.strokeWidth = 1.3f * density
-        ringPaint.color = Color.parseColor("#E0FCFF")
+        ringPaint.color = if (isFriday) {
+            Color.argb(0xE8, 0xFF, 0xE6, 0xC8)
+        } else {
+            Color.parseColor("#E0FCFF")
+        }
         canvas.drawCircle(rightCx, cy, pulseR, ringPaint)
 
-        fillPaint.shader?.let { saved ->
-            fillPaint.shader = null
-            fillPaint.color = Color.parseColor("#E6FCFF")
-            canvas.drawCircle(rightCx, cy, pulseR * 0.36f, fillPaint)
-            fillPaint.shader = saved
+        coreDotPaint.color = if (isFriday) {
+            Color.argb(0xEC, 0xFF, 0xF0, 0xDA)
+        } else {
+            Color.parseColor("#E6FCFF")
         }
+        canvas.drawCircle(rightCx, cy, pulseR * 0.36f, coreDotPaint)
     }
 }
