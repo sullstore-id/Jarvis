@@ -7,22 +7,33 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.max
@@ -39,9 +50,12 @@ object PhoneFinder {
     private const val TAG = "PhoneFinder"
     private const val PREFS_NAME = "jarvis_prefs"
     private const val KEY_SYNC_PIN = "finder_sync_pin"
+    private const val KEY_IP_JARVIS = "finder_last_ip_jarvis"
+    private const val KEY_IP_FRIDAY = "finder_last_ip_friday"
     private const val DEFAULT_PIN = "7788"
 
     private const val UDP_PORT = 47777
+    private const val TCP_PORT = 47778
     private const val PACKET_PREFIX = "JFIND"
     private const val SAMPLE_RATE = 22050
 
@@ -49,21 +63,22 @@ object PhoneFinder {
     private const val VOLUME_RATIO = 0.55f
 
     private const val AUTO_STOP_MS = 30_000L
-    private const val ACK_TIMEOUT_MS = 4_000L
+    private const val ACK_TIMEOUT_MS = 8_500L
     private const val ACK_MIN_SPEAK_DELAY_MS = 2_400L
+    private const val HEARTBEAT_INTERVAL_MS = 45_000L
+    private const val LISTENER_RESTART_MS = 2_000L
 
     private val FIND_VERB_REGEX = Regex("\\b(cari|dimana|di mana|mana|panggil|bunyikan|hilang|ping)\\b")
     private val STOP_VERB_REGEX = Regex("\\b(stop|berhenti|matikan|diam|ketemu|cukup|udah|sudah)\\b")
 
-    // ID unik per proses agar HP pengirim tidak memicu dirinya sendiri
     private val instanceId: String = UUID.randomUUID().toString().take(8)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile
-    private var isAlerting = false
+    private val isAlertingFlag = AtomicBoolean(false)
+    private val activeFindSeq = AtomicLong(0L)
 
     @Volatile
-    private var isListening = false
+    private var shouldKeepListening = false
 
     @Volatile
     private var speakCallback: ((String) -> Unit)? = null
@@ -75,6 +90,9 @@ object PhoneFinder {
     private var waitingForTarget: String? = null
 
     @Volatile
+    private var waitingReqId: String? = null
+
+    @Volatile
     private var lastFindSentMs = 0L
 
     private var savedAlarmVolume = 0
@@ -84,13 +102,26 @@ object PhoneFinder {
 
     private var alertLoopThread: Thread? = null
     private var torchThread: Thread? = null
-    private var listenerThread: Thread? = null
-    private var listenerSocket: DatagramSocket? = null
+    private var udpListenerThread: Thread? = null
+    private var tcpListenerThread: Thread? = null
+    private var udpListenerSocket: DatagramSocket? = null
+    private var tcpServerSocket: ServerSocket? = null
+
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var alertWakeLock: PowerManager.WakeLock? = null
+    private var sendWakeLock: PowerManager.WakeLock? = null
 
     private var autoStopRunnable: Runnable? = null
     private var ackTimeoutRunnable: Runnable? = null
     private var ackSpeakRunnable: Runnable? = null
+    private var heartbeatRunnable: Runnable? = null
+
+    private data class LanTargetInfo(
+        val localAddresses: List<Inet4Address>,
+        val broadcastTargets: Set<InetAddress>,
+        val unicastTargets: Set<InetAddress>
+    )
 
     fun setSpeakCallback(callback: ((String) -> Unit)?) {
         speakCallback = callback
@@ -112,9 +143,15 @@ object PhoneFinder {
             .apply()
     }
 
-    fun isRunning(): Boolean = isAlerting
+    fun isRunning(): Boolean = isAlertingFlag.get()
 
-    private fun currentRole(): String {
+    private fun currentRole(context: Context? = null): String {
+        if (context != null) {
+            try {
+                AssistantPersona.syncActiveTheme(context)
+            } catch (_: Exception) {
+            }
+        }
         return if (AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY) {
             TARGET_FRIDAY
         } else {
@@ -155,10 +192,34 @@ object PhoneFinder {
         return best
     }
 
-    /**
-     * Panggil paling atas di pemroses perintah suara.
-     * Mengembalikan true jika perintah sudah ditangani PhoneFinder.
-     */
+    private fun savePeerIp(context: Context, role: String, addr: InetAddress?) {
+        if (addr !is Inet4Address || addr.isLoopbackAddress || !addr.isSiteLocalAddress) return
+        val ip = addr.hostAddress ?: return
+        val key = when (role.uppercase()) {
+            TARGET_FRIDAY -> KEY_IP_FRIDAY
+            TARGET_JARVIS -> KEY_IP_JARVIS
+            else -> return
+        }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(key, null) != ip) {
+            prefs.edit().putString(key, ip).apply()
+            Log.d(TAG, "Cache IP $role disimpan: $ip")
+        }
+    }
+
+    private fun getCachedPeerIps(context: Context, targetRole: String): List<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return when (targetRole.uppercase()) {
+            TARGET_FRIDAY -> listOfNotNull(prefs.getString(KEY_IP_FRIDAY, null))
+            TARGET_JARVIS -> listOfNotNull(prefs.getString(KEY_IP_JARVIS, null))
+            TARGET_ALL -> listOfNotNull(
+                prefs.getString(KEY_IP_JARVIS, null),
+                prefs.getString(KEY_IP_FRIDAY, null)
+            ).distinct()
+            else -> emptyList()
+        }
+    }
+
     fun handleVoiceCommand(
         context: Context,
         rawText: String,
@@ -168,11 +229,10 @@ object PhoneFinder {
         if (cmd.isEmpty()) return false
 
         val appCtx = context.applicationContext
-        val myRole = currentRole()
+        val myRole = currentRole(appCtx)
         val hasStop = STOP_VERB_REGEX.containsMatchIn(cmd)
 
-        // 1. Jika HP ini sedang nyahut, langsung hentikan saat user bilang "ketemu"/"stop"/dll
-        if (isAlerting && hasStop) {
+        if (isAlertingFlag.get() && hasStop) {
             stop(appCtx, onSpeak)
             return true
         }
@@ -184,8 +244,6 @@ object PhoneFinder {
             cmd.contains("hp kedua") ||
             cmd.contains("hp lain")
 
-        // Jika dua nama disebut sekaligus (contoh: "friday cari jarvis"),
-        // pastikan hanya HP yang dipanggil duluan yang menjalankan perintah.
         if (mentionsJarvis && mentionsFriday) {
             val fridayIdx = indexOfFirst(cmd, "friday", "fridey", "fraiday")
             val jarvisIdx = indexOfFirst(cmd, "jarvis", "jarfiz", "jarpis")
@@ -202,7 +260,6 @@ object PhoneFinder {
             else -> null
         } ?: return false
 
-        // 2. Perintah stop jarak jauh (contoh: "stop cari jarvis", "jarvis ketemu")
         val isStopOther = hasStop && (
             cmd.contains("cari") ||
                 cmd.contains("alarm") ||
@@ -215,10 +272,8 @@ object PhoneFinder {
             return true
         }
 
-        // 3. Perintah cari perangkat lain (contoh: "friday cari jarvis" / "cari jarvis")
         if (FIND_VERB_REGEX.containsMatchIn(cmd)) {
             if (targetRole == myRole) {
-                // Kalau salah sebut nama sendiri, tetap jawab sopan tanpa broadcast ke diri sendiri
                 val speaker = onSpeak ?: speakCallback
                 mainHandler.post { speaker?.invoke("Saya di sini, tuan.") }
                 return true
@@ -230,9 +285,6 @@ object PhoneFinder {
         return false
     }
 
-    /**
-     * Kirim sinyal pencarian ke HP lain di Wi-Fi / Hotspot yang sama.
-     */
     fun sendRemoteFind(
         context: Context,
         targetRole: String,
@@ -243,13 +295,33 @@ object PhoneFinder {
         val spokenTarget = roleSpokenName(normTarget)
         val bannerTarget = roleBannerName(normTarget)
         val pin = getSyncPin(appCtx)
-        val senderRole = currentRole()
-        val payload = "$PACKET_PREFIX|FIND|$normTarget|$pin|$senderRole|$instanceId"
+        val senderRole = currentRole(appCtx)
+        val reqId = UUID.randomUUID().toString().take(6)
+        val payload = "$PACKET_PREFIX|FIND|$normTarget|$pin|$senderRole|$instanceId|$reqId"
+        val cb = onSpeak ?: speakCallback
+
+        val lanInfo = collectLanTargets()
+        if (lanInfo.localAddresses.isEmpty()) {
+            DynamicBarController.show(
+                appCtx,
+                "Wi-Fi / Hotspot tidak aktif",
+                DynamicBarController.STATE_IDLE,
+                forceIgnoreToggle = true
+            )
+            DynamicBarController.hideWithDelay(3500L)
+            mainHandler.post {
+                cb?.invoke("Wi-Fi atau hotspot tidak terdeteksi, tuan. Sambungkan kedua HP dulu.")
+            }
+            return
+        }
 
         startListener(appCtx)
-        val cb = onSpeak ?: speakCallback
+        acquireSendWakeLock(appCtx)
+
+        val seq = activeFindSeq.incrementAndGet()
         pendingAckSpeak = cb
         waitingForTarget = normTarget
+        waitingReqId = reqId
         lastFindSentMs = SystemClock.uptimeMillis()
 
         cancelAckSpeak()
@@ -263,21 +335,26 @@ object PhoneFinder {
 
         cancelAckTimeout()
         ackTimeoutRunnable = Runnable {
+            if (seq != activeFindSeq.get()) return@Runnable
             val missing = waitingForTarget ?: return@Runnable
             val missSpoken = roleSpokenName(missing)
             val missBanner = roleBannerName(missing)
+            activeFindSeq.incrementAndGet()
             waitingForTarget = null
+            waitingReqId = null
             pendingAckSpeak = null
+            releaseSendWakeLock()
             DynamicBarController.updateSubtitle("$missBanner tidak merespons.")
-            DynamicBarController.hideWithDelay(3500L)
+            DynamicBarController.hideWithDelay(4000L)
             mainHandler.post {
-                cb?.invoke("$missSpoken belum merespons, tuan. Pastikan kedua HP di Wi-Fi atau hotspot yang sama.")
+                cb?.invoke("$missSpoken belum merespons, tuan. Pastikan aplikasi di $missSpoken aktif dan baterai tidak dibatasi.")
             }
         }
         mainHandler.postDelayed(ackTimeoutRunnable!!, ACK_TIMEOUT_MS)
 
+        val cachedIps = getCachedPeerIps(appCtx, normTarget)
         Thread {
-            sendBroadcastBursts(payload)
+            sendReliableFindLoop(appCtx, payload, lanInfo, cachedIps, seq)
         }.apply {
             name = "PhoneFinder-SendFind"
             isDaemon = true
@@ -285,9 +362,6 @@ object PhoneFinder {
         }
     }
 
-    /**
-     * Kirim perintah berhenti ke HP lain yang sedang menyahut.
-     */
     fun sendRemoteStop(
         context: Context,
         targetRole: String,
@@ -298,13 +372,19 @@ object PhoneFinder {
         val spokenTarget = roleSpokenName(normTarget)
         val bannerTarget = roleBannerName(normTarget)
         val pin = getSyncPin(appCtx)
-        val senderRole = currentRole()
-        val payload = "$PACKET_PREFIX|STOP|$normTarget|$pin|$senderRole|$instanceId"
+        val senderRole = currentRole(appCtx)
+        val reqId = UUID.randomUUID().toString().take(6)
+        val payload = "$PACKET_PREFIX|STOP|$normTarget|$pin|$senderRole|$instanceId|$reqId"
+        val lanInfo = collectLanTargets()
+        val cachedIps = getCachedPeerIps(appCtx, normTarget)
 
+        val seq = activeFindSeq.incrementAndGet()
         cancelAckTimeout()
         cancelAckSpeak()
         waitingForTarget = null
+        waitingReqId = null
         pendingAckSpeak = null
+        releaseSendWakeLock()
 
         DynamicBarController.show(
             appCtx,
@@ -315,8 +395,15 @@ object PhoneFinder {
         DynamicBarController.hideWithDelay(2200L)
         mainHandler.post { (onSpeak ?: speakCallback)?.invoke("Baik tuan, $spokenTarget dihentikan.") }
 
+        for (ip in cachedIps) {
+            trySendTcpAsync(appCtx, ip, payload, seq, expectAck = false)
+        }
         Thread {
-            sendBroadcastBursts(payload)
+            val data = payload.toByteArray(Charsets.UTF_8)
+            val cachedAddrs = parseIpList(cachedIps)
+            sendUdpBurst(appCtx, data, lanInfo, cachedAddrs, includeSweep = false, seq = seq)
+            sleepCheckingSeq(200L, seq)
+            sendUdpBurst(appCtx, data, lanInfo, cachedAddrs, includeSweep = true, seq = seq)
         }.apply {
             name = "PhoneFinder-SendStop"
             isDaemon = true
@@ -324,9 +411,6 @@ object PhoneFinder {
         }
     }
 
-    /**
-     * Mulai mode "nyahut" di HP penerima (ping sonar pendek bergantian dengan suara TTS, volume 55%).
-     */
     private fun startAlert(
         context: Context,
         callerRole: String,
@@ -336,19 +420,22 @@ object PhoneFinder {
         if (onSpeak != null) {
             speakCallback = onSpeak
         }
-        if (isAlerting) return
-        isAlerting = true
+        if (!isAlertingFlag.compareAndSet(false, true)) return
 
-        val isFriday = AssistantPersona.activeMode == AssistantPersona.Mode.FRIDAY
+        acquireAlertWakeLock(appCtx)
+        val myRole = currentRole(appCtx)
+        val isFriday = myRole == TARGET_FRIDAY
         val callerSpoken = roleSpokenName(callerRole)
         val callerBanner = roleBannerName(callerRole)
 
-        DynamicBarController.show(
-            appCtx,
-            "Dipanggil $callerBanner • 'ketemu'",
-            DynamicBarController.STATE_SPEAKING,
-            forceIgnoreToggle = true
-        )
+        mainHandler.post {
+            DynamicBarController.show(
+                appCtx,
+                "Dipanggil $callerBanner • 'ketemu'",
+                DynamicBarController.STATE_SPEAKING,
+                forceIgnoreToggle = true
+            )
+        }
 
         applyHalfVolume(appCtx)
         startGentleVibration(appCtx)
@@ -360,7 +447,6 @@ object PhoneFinder {
         }
         mainHandler.postDelayed(autoStopRunnable!!, AUTO_STOP_MS)
 
-        // Satu loop bergantian: 1 ping sonar pendek -> TTS nyahut -> jeda tenang -> ulang
         alertLoopThread = Thread {
             runCallAndResponseLoop(isFriday, callerSpoken)
         }.apply {
@@ -369,7 +455,6 @@ object PhoneFinder {
             start()
         }
 
-        // Kedip senter lembut agar mudah terlihat di ruangan gelap / bawah bantal
         torchThread = Thread {
             runSoftTorchBlink(appCtx)
         }.apply {
@@ -379,12 +464,8 @@ object PhoneFinder {
         }
     }
 
-    /**
-     * Hentikan mode nyahut dan kembalikan volume alarm + media ke semula.
-     */
     fun stop(context: Context, onSpeak: ((String) -> Unit)? = null) {
-        val wasAlerting = isAlerting
-        isAlerting = false
+        val wasAlerting = isAlertingFlag.getAndSet(false)
         cancelAutoStop()
 
         alertLoopThread?.interrupt()
@@ -396,41 +477,98 @@ object PhoneFinder {
         stopVibration(appCtx)
         forceTorchOff(appCtx)
         restoreVolumes(appCtx)
+        releaseAlertWakeLock()
         DynamicBarController.updateAudioLevel(0f)
 
         if (wasAlerting) {
-            DynamicBarController.updateSubtitle("Siap tuan.")
-            DynamicBarController.hideWithDelay(2000L)
-            mainHandler.post { (onSpeak ?: speakCallback)?.invoke("Siap tuan, panggilan dihentikan.") }
+            mainHandler.post {
+                DynamicBarController.updateSubtitle("Siap tuan.")
+                DynamicBarController.hideWithDelay(2000L)
+                (onSpeak ?: speakCallback)?.invoke("Siap tuan, panggilan dihentikan.")
+            }
         }
     }
 
-    /**
-     * Jalankan listener UDP di background agar HP ini selalu siap dipanggil HP satunya.
-     */
+    @Synchronized
     fun startListener(context: Context) {
-        if (isListening) return
         val appCtx = context.applicationContext
-        isListening = true
-        acquireMulticastLock(appCtx)
+        shouldKeepListening = true
+        acquireRadioLocks(appCtx)
 
-        listenerThread = Thread {
+        if (udpListenerThread?.isAlive != true) {
+            udpListenerThread = Thread {
+                runUdpListenerLoop(appCtx)
+            }.apply {
+                name = "PhoneFinder-UdpListener"
+                isDaemon = true
+                start()
+            }
+        }
+
+        if (tcpListenerThread?.isAlive != true) {
+            tcpListenerThread = Thread {
+                runTcpListenerLoop(appCtx)
+            }.apply {
+                name = "PhoneFinder-TcpListener"
+                isDaemon = true
+                start()
+            }
+        }
+
+        scheduleHeartbeat(appCtx, delayMs = 1_500L)
+    }
+
+    @Synchronized
+    fun stopListener() {
+        shouldKeepListening = false
+        cancelHeartbeat()
+        cancelAckTimeout()
+        cancelAckSpeak()
+        activeFindSeq.incrementAndGet()
+        waitingForTarget = null
+        waitingReqId = null
+        pendingAckSpeak = null
+
+        try {
+            udpListenerSocket?.close()
+        } catch (_: Exception) {
+        }
+        udpListenerSocket = null
+
+        try {
+            tcpServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        tcpServerSocket = null
+
+        udpListenerThread?.interrupt()
+        tcpListenerThread?.interrupt()
+        udpListenerThread = null
+        tcpListenerThread = null
+
+        releaseRadioLocks()
+        releaseSendWakeLock()
+    }
+
+    private fun runUdpListenerLoop(appCtx: Context) {
+        val buf = ByteArray(512)
+        while (shouldKeepListening && !Thread.currentThread().isInterrupted) {
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
+                    receiveBufferSize = 64 * 1024
                     bind(InetSocketAddress(UDP_PORT))
                 }
-                listenerSocket = socket
-                val buf = ByteArray(512)
+                udpListenerSocket = socket
 
-                while (isListening && !socket.isClosed) {
+                while (shouldKeepListening && !socket.isClosed) {
                     val packet = DatagramPacket(buf, buf.size)
                     try {
                         socket.receive(packet)
                         val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                        handleIncomingPacket(appCtx, msg, packet.address)
+                        handleIncomingPacket(appCtx, msg, packet.address, replyViaUdp = true)
                     } catch (_: SocketException) {
                         break
                     } catch (e: Exception) {
@@ -438,66 +576,212 @@ object PhoneFinder {
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Gagal membuka listener UDP: ${e.message}")
+                Log.w(TAG, "Listener UDP terputus, coba restart: ${e.message}")
             } finally {
                 try {
                     socket?.close()
                 } catch (_: Exception) {
                 }
-                if (listenerSocket === socket) listenerSocket = null
-                isListening = false
-                releaseMulticastLock()
+                if (udpListenerSocket === socket) udpListenerSocket = null
             }
-        }.apply {
-            name = "PhoneFinder-Listener"
-            isDaemon = true
-            start()
+
+            if (shouldKeepListening) {
+                try {
+                    Thread.sleep(LISTENER_RESTART_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
         }
     }
 
-    fun stopListener() {
-        isListening = false
+    private fun runTcpListenerLoop(appCtx: Context) {
+        while (shouldKeepListening && !Thread.currentThread().isInterrupted) {
+            var server: ServerSocket? = null
+            try {
+                server = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(TCP_PORT))
+                }
+                tcpServerSocket = server
+
+                while (shouldKeepListening && !server.isClosed) {
+                    val client = try {
+                        server.accept()
+                    } catch (_: SocketException) {
+                        break
+                    }
+                    Thread {
+                        handleTcpClient(appCtx, client)
+                    }.apply {
+                        name = "PhoneFinder-TcpClient"
+                        isDaemon = true
+                        start()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Listener TCP terputus, coba restart: ${e.message}")
+            } finally {
+                try {
+                    server?.close()
+                } catch (_: Exception) {
+                }
+                if (tcpServerSocket === server) tcpServerSocket = null
+            }
+
+            if (shouldKeepListening) {
+                try {
+                    Thread.sleep(LISTENER_RESTART_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun handleTcpClient(appCtx: Context, client: Socket) {
         try {
-            listenerSocket?.close()
+            client.soTimeout = 1_500
+            val line = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+                .readLine()
+                ?.trim()
+                ?: return
+            if (line.length > 256) return
+            val ackReply = handleIncomingPacket(appCtx, line, client.inetAddress, replyViaUdp = false)
+            if (ackReply != null) {
+                client.getOutputStream().apply {
+                    write((ackReply + "\n").toByteArray(Charsets.UTF_8))
+                    flush()
+                }
+            }
         } catch (_: Exception) {
+        } finally {
+            try {
+                client.close()
+            } catch (_: Exception) {
+            }
         }
-        listenerSocket = null
-        listenerThread?.interrupt()
-        listenerThread = null
-        releaseMulticastLock()
     }
 
-    private fun handleIncomingPacket(appCtx: Context, raw: String, senderAddr: InetAddress) {
+    private fun scheduleHeartbeat(appCtx: Context, delayMs: Long) {
+        cancelHeartbeat()
+        heartbeatRunnable = Runnable {
+            if (!shouldKeepListening) return@Runnable
+            if (!isAlertingFlag.get()) {
+                Thread {
+                    sendHeartbeat(appCtx)
+                }.apply {
+                    name = "PhoneFinder-Heartbeat"
+                    isDaemon = true
+                    start()
+                }
+            }
+            if (shouldKeepListening) {
+                scheduleHeartbeat(appCtx, HEARTBEAT_INTERVAL_MS)
+            }
+        }
+        mainHandler.postDelayed(heartbeatRunnable!!, delayMs)
+    }
+
+    private fun cancelHeartbeat() {
+        heartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        heartbeatRunnable = null
+    }
+
+    private fun sendHeartbeat(appCtx: Context) {
+        val info = collectLanTargets(includeUnicasts = false)
+        if (info.localAddresses.isEmpty()) return
+        val myRole = currentRole(appCtx)
+        val pin = getSyncPin(appCtx)
+        val payload = "$PACKET_PREFIX|HELLO|$myRole|$pin|$instanceId"
+        val data = payload.toByteArray(Charsets.UTF_8)
+        sendUdpBurst(
+            context = appCtx,
+            data = data,
+            info = info,
+            priorityAddrs = emptyList(),
+            includeSweep = false,
+            seq = null
+        )
+    }
+
+    /**
+     * Memproses paket masuk (UDP maupun TCP).
+     * Mengembalikan string ACK jika paket berupa FIND valid untuk perangkat ini.
+     */
+    private fun handleIncomingPacket(
+        appCtx: Context,
+        raw: String,
+        senderAddr: InetAddress,
+        replyViaUdp: Boolean
+    ): String? {
         val parts = raw.split("|")
-        if (parts.size < 5 || parts[0] != PACKET_PREFIX) return
+        if (parts.size < 5 || parts[0] != PACKET_PREFIX) return null
 
         val action = parts[1].uppercase()
         val pin = getSyncPin(appCtx)
 
         when (action) {
+            "HELLO" -> {
+                val senderRole = parts[2].uppercase()
+                val packetPin = parts[3]
+                val senderId = parts[4]
+                if (senderId == instanceId) return null
+                if (!packetPin.equals(pin, ignoreCase = true)) return null
+
+                savePeerIp(appCtx, senderRole, senderAddr)
+                val myRole = currentRole(appCtx)
+                val reply = "$PACKET_PREFIX|HERE|$myRole|$pin|$instanceId"
+                if (replyViaUdp) {
+                    sendSpacedDirectUdpAsync(appCtx, reply, senderAddr, repeats = 1, gapMs = 0L)
+                }
+                return reply
+            }
+
+            "HERE" -> {
+                val responderRole = parts[2].uppercase()
+                val packetPin = parts[3]
+                val responderId = parts[4]
+                if (responderId == instanceId) return null
+                if (!packetPin.equals(pin, ignoreCase = true)) return null
+
+                savePeerIp(appCtx, responderRole, senderAddr)
+                return null
+            }
+
             "FIND", "STOP" -> {
-                if (parts.size < 6) return
+                if (parts.size < 6) return null
                 val target = parts[2].uppercase()
                 val packetPin = parts[3]
                 val senderRole = parts[4].uppercase()
                 val senderId = parts[5]
+                val reqId = if (parts.size >= 7) parts[6] else ""
 
-                if (senderId == instanceId) return
-                if (!packetPin.equals(pin, ignoreCase = true)) return
+                if (senderId == instanceId) return null
+                if (!packetPin.equals(pin, ignoreCase = true)) return null
 
-                val myRole = currentRole()
-                if (target != TARGET_ALL && target != myRole) return
+                savePeerIp(appCtx, senderRole, senderAddr)
+                val myRole = currentRole(appCtx)
+                if (target != TARGET_ALL && target != myRole) return null
 
-                if (action == "FIND") {
-                    val ack = "$PACKET_PREFIX|ACK|$myRole|$pin|$instanceId"
-                    sendDirectUdp(ack, senderAddr)
+                return if (action == "FIND") {
+                    val ack = if (reqId.isNotEmpty()) {
+                        "$PACKET_PREFIX|ACK|$myRole|$pin|$instanceId|$reqId"
+                    } else {
+                        "$PACKET_PREFIX|ACK|$myRole|$pin|$instanceId"
+                    }
+                    if (replyViaUdp) {
+                        sendSpacedDirectUdpAsync(appCtx, ack, senderAddr, repeats = 3, gapMs = 140L)
+                    }
                     mainHandler.post {
                         startAlert(appCtx, senderRole)
                     }
+                    ack
                 } else {
                     mainHandler.post {
                         stop(appCtx, speakCallback)
                     }
+                    null
                 }
             }
 
@@ -505,26 +789,35 @@ object PhoneFinder {
                 val responderRole = parts[2].uppercase()
                 val packetPin = parts[3]
                 val responderId = parts[4]
+                val packetReqId = if (parts.size >= 6) parts[5] else ""
 
-                if (responderId == instanceId) return
-                if (!packetPin.equals(pin, ignoreCase = true)) return
+                if (responderId == instanceId) return null
+                if (!packetPin.equals(pin, ignoreCase = true)) return null
+
+                savePeerIp(appCtx, responderRole, senderAddr)
 
                 mainHandler.post {
                     val expected = waitingForTarget ?: return@post
                     if (expected != TARGET_ALL && expected != responderRole) return@post
+                    val expReq = waitingReqId
+                    if (!expReq.isNullOrEmpty() && packetReqId.isNotEmpty() && packetReqId != expReq) {
+                        return@post
+                    }
 
                     val spoken = roleSpokenName(responderRole)
                     val banner = roleBannerName(responderRole)
                     val cb = pendingAckSpeak ?: speakCallback
 
+                    activeFindSeq.incrementAndGet()
                     cancelAckTimeout()
                     waitingForTarget = null
+                    waitingReqId = null
                     pendingAckSpeak = null
+                    releaseSendWakeLock()
 
                     DynamicBarController.updateSubtitle("$banner menyahut!")
                     DynamicBarController.hideWithDelay(5000L)
 
-                    // Jeda supaya kalimat "Baik tuan, sedang mencari..." tidak terpotong oleh ACK
                     val elapsed = SystemClock.uptimeMillis() - lastFindSentMs
                     val waitMs = max(0L, ACK_MIN_SPEAK_DELAY_MS - elapsed)
                     cancelAckSpeak()
@@ -534,8 +827,374 @@ object PhoneFinder {
                     }
                     mainHandler.postDelayed(ackSpeakRunnable!!, waitMs)
                 }
+                return null
             }
         }
+        return null
+    }
+
+    private fun isExcludedInterface(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("rmnet") ||
+            n.startsWith("ccmni") ||
+            n.startsWith("pdp") ||
+            n.startsWith("tun") ||
+            n.startsWith("ppp") ||
+            n.startsWith("dummy") ||
+            n.startsWith("lo")
+    }
+
+    private fun collectLanTargets(includeUnicasts: Boolean = true): LanTargetInfo {
+        val localAddrs = mutableListOf<Inet4Address>()
+        val broadcasts = linkedSetOf<InetAddress>()
+        val unicasts = linkedSetOf<InetAddress>()
+
+        try {
+            broadcasts.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {
+        }
+
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            if (interfaces != null) {
+                while (interfaces.hasMoreElements()) {
+                    val iface = interfaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback || iface.isPointToPoint) continue
+                    if (isExcludedInterface(iface.name)) continue
+
+                    for (ifaceAddr in iface.interfaceAddresses) {
+                        val addr = ifaceAddr.address
+                        if (addr !is Inet4Address || addr.isLoopbackAddress) continue
+                        if (!addr.isSiteLocalAddress) continue
+
+                        localAddrs.add(addr)
+                        ifaceAddr.broadcast?.let { broadcasts.add(it) }
+
+                        if (includeUnicasts) {
+                            val octets = addr.address
+                            if (octets.size == 4) {
+                                val b0 = octets[0].toInt() and 0xFF
+                                val b1 = octets[1].toInt() and 0xFF
+                                val b2 = octets[2].toInt() and 0xFF
+                                val selfHost = octets[3].toInt() and 0xFF
+                                for (host in 1..254) {
+                                    if (host == selfHost) continue
+                                    try {
+                                        val ipBytes = byteArrayOf(
+                                            b0.toByte(),
+                                            b1.toByte(),
+                                            b2.toByte(),
+                                            host.toByte()
+                                        )
+                                        unicasts.add(InetAddress.getByAddress(ipBytes))
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal membaca antarmuka jaringan: ${e.message}")
+        }
+
+        return LanTargetInfo(localAddrs, broadcasts, unicasts)
+    }
+
+    private fun parseIpList(ips: List<String>): List<InetAddress> {
+        val out = mutableListOf<InetAddress>()
+        for (ip in ips) {
+            try {
+                out.add(InetAddress.getByName(ip))
+            } catch (_: Exception) {
+            }
+        }
+        return out
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findWifiNetworks(context: Context): List<Network> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return emptyList()
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return emptyList()
+            val result = mutableListOf<Network>()
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    result.add(net)
+                }
+            }
+            result
+        } catch (_: SecurityException) {
+            emptyList()
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal membaca jaringan Wi-Fi: ${e.message}")
+            emptyList()
+        }
+    }
+
+    private fun sendReliableFindLoop(
+        context: Context,
+        payload: String,
+        info: LanTargetInfo,
+        cachedIps: List<String>,
+        seq: Long
+    ) {
+        val data = payload.toByteArray(Charsets.UTF_8)
+        val cachedAddrs = parseIpList(cachedIps)
+
+        // Gelombang 1: TCP paralel ke IP cache + UDP ringan (cache & broadcast)
+        for (ip in cachedIps) {
+            trySendTcpAsync(context, ip, payload, seq, expectAck = true)
+        }
+        sendUdpBurst(context, data, info, cachedAddrs, includeSweep = false, seq = seq)
+        if (!sleepCheckingSeq(700L, seq)) return
+
+        // Gelombang 2: UDP cache + broadcast + sapuan /24 berjeda halus
+        sendUdpBurst(context, data, info, cachedAddrs, includeSweep = true, seq = seq)
+        if (!sleepCheckingSeq(1_500L, seq)) return
+
+        // Gelombang 3: ulang TCP + broadcast ringan
+        for (ip in cachedIps) {
+            trySendTcpAsync(context, ip, payload, seq, expectAck = true)
+        }
+        sendUdpBurst(context, data, info, cachedAddrs, includeSweep = false, seq = seq)
+        if (!sleepCheckingSeq(1_800L, seq)) return
+
+        // Gelombang 4: sapuan /24 terakhir kalau masih belum ada ACK
+        sendUdpBurst(context, data, info, cachedAddrs, includeSweep = true, seq = seq)
+    }
+
+    private fun sendUdpBurst(
+        context: Context,
+        data: ByteArray,
+        info: LanTargetInfo,
+        priorityAddrs: List<InetAddress>,
+        includeSweep: Boolean,
+        seq: Long?
+    ) {
+        if (seq != null && seq != activeFindSeq.get()) return
+        val wifiNetworks = findWifiNetworks(context)
+
+        // Prioritaskan jalur Wi-Fi; jika tidak ada network Wi-Fi (misal mode hotspot), pakai local IP
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1 && wifiNetworks.isNotEmpty()) {
+            for (net in wifiNetworks) {
+                if (seq != null && seq != activeFindSeq.get()) return
+                try {
+                    DatagramSocket().use { socket ->
+                        socket.broadcast = true
+                        socket.sendBufferSize = 64 * 1024
+                        net.bindSocket(socket)
+                        sendToTargetsPaced(socket, data, priorityAddrs, info.broadcastTargets, info.unicastTargets, includeSweep, seq)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            for (localIp in info.localAddresses) {
+                if (seq != null && seq != activeFindSeq.get()) return
+                try {
+                    DatagramSocket(null).use { socket ->
+                        socket.reuseAddress = true
+                        socket.broadcast = true
+                        socket.sendBufferSize = 64 * 1024
+                        socket.bind(InetSocketAddress(localIp, 0))
+                        sendToTargetsPaced(socket, data, priorityAddrs, info.broadcastTargets, info.unicastTargets, includeSweep, seq)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Fallback broadcast ringan lewat socket default
+        if (seq == null || seq == activeFindSeq.get()) {
+            try {
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    socket.sendBufferSize = 64 * 1024
+                    sendToTargetsPaced(socket, data, priorityAddrs, info.broadcastTargets, emptySet(), false, seq)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun sendToTargetsPaced(
+        socket: DatagramSocket,
+        data: ByteArray,
+        priorityAddrs: List<InetAddress>,
+        broadcasts: Set<InetAddress>,
+        unicasts: Set<InetAddress>,
+        includeSweep: Boolean,
+        seq: Long?
+    ) {
+        val prioritySet = priorityAddrs.toSet()
+        for (addr in priorityAddrs) {
+            if (seq != null && seq != activeFindSeq.get()) return
+            repeat(2) {
+                try {
+                    socket.send(DatagramPacket(data, data.size, addr, UDP_PORT))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        for (addr in broadcasts) {
+            if (seq != null && seq != activeFindSeq.get()) return
+            try {
+                socket.send(DatagramPacket(data, data.size, addr, UDP_PORT))
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!includeSweep) return
+
+        var sentCount = 0
+        for (addr in unicasts) {
+            if (seq != null && seq != activeFindSeq.get()) return
+            if (addr in prioritySet) continue
+            try {
+                socket.send(DatagramPacket(data, data.size, addr, UDP_PORT))
+                sentCount++
+                // Jeda halus tiap 8 paket agar buffer Wi-Fi & router tidak membuang paket/ACK
+                if (sentCount % 8 == 0) {
+                    try {
+                        Thread.sleep(5L)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun trySendTcpAsync(
+        context: Context,
+        ip: String,
+        payload: String,
+        seq: Long,
+        expectAck: Boolean
+    ) {
+        Thread {
+            if (seq != activeFindSeq.get()) return@Thread
+            val addr = try {
+                InetAddress.getByName(ip)
+            } catch (_: Exception) {
+                return@Thread
+            }
+            val wifiNetworks = findWifiNetworks(context)
+            val lineBytes = (payload + "\n").toByteArray(Charsets.UTF_8)
+
+            fun attempt(net: Network?): Boolean {
+                if (seq != activeFindSeq.get()) return true
+                var sock: Socket? = null
+                return try {
+                    sock = Socket()
+                    if (net != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                        net.bindSocket(sock)
+                    }
+                    sock.connect(InetSocketAddress(addr, TCP_PORT), 900)
+                    sock.soTimeout = 1_300
+                    sock.getOutputStream().apply {
+                        write(lineBytes)
+                        flush()
+                    }
+                    if (expectAck) {
+                        val resp = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                            .readLine()
+                            ?.trim()
+                        if (!resp.isNullOrEmpty()) {
+                            handleIncomingPacket(context, resp, addr, replyViaUdp = false)
+                            return true
+                        }
+                        return false
+                    }
+                    true
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    try {
+                        sock?.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            if (wifiNetworks.isNotEmpty()) {
+                for (net in wifiNetworks) {
+                    if (attempt(net)) return@Thread
+                }
+            }
+            attempt(null)
+        }.apply {
+            name = "PhoneFinder-TcpSend"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun sendSpacedDirectUdpAsync(
+        context: Context,
+        payload: String,
+        targetAddr: InetAddress,
+        repeats: Int,
+        gapMs: Long
+    ) {
+        Thread {
+            val data = payload.toByteArray(Charsets.UTF_8)
+            val wifiNetworks = findWifiNetworks(context)
+            repeat(repeats) { idx ->
+                var sent = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1 && wifiNetworks.isNotEmpty()) {
+                    for (net in wifiNetworks) {
+                        try {
+                            DatagramSocket().use { socket ->
+                                net.bindSocket(socket)
+                                socket.send(DatagramPacket(data, data.size, targetAddr, UDP_PORT))
+                                sent = true
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                if (!sent) {
+                    try {
+                        DatagramSocket().use { socket ->
+                            socket.send(DatagramPacket(data, data.size, targetAddr, UDP_PORT))
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                if (idx < repeats - 1 && gapMs > 0L) {
+                    try {
+                        Thread.sleep(gapMs)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+            }
+        }.apply {
+            name = "PhoneFinder-DirectAck"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun sleepCheckingSeq(totalMs: Long, seq: Long): Boolean {
+        var slept = 0L
+        while (slept < totalMs) {
+            if (seq != activeFindSeq.get()) return false
+            val step = min(50L, totalMs - slept)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                return false
+            }
+            slept += step
+        }
+        return seq == activeFindSeq.get()
     }
 
     private fun runCallAndResponseLoop(isFriday: Boolean, callerSpoken: String) {
@@ -556,22 +1215,19 @@ object PhoneFinder {
 
         var cycle = 0
         try {
-            while (isAlerting && !Thread.currentThread().isInterrupted) {
-                // 1. Putar 1 ping sci-fi lembut sebagai penanda awal
+            while (isAlertingFlag.get() && !Thread.currentThread().isInterrupted) {
                 playSinglePing(pcm)
-                if (!isAlerting) break
+                if (!isAlertingFlag.get()) break
 
                 Thread.sleep(160L)
-                if (!isAlerting) break
+                if (!isAlertingFlag.get()) break
 
-                // 2. Nyahut lewat suara TTS (tidak tertimpa bunyi sirine)
                 val line = replies[cycle % replies.size]
                 cycle++
                 mainHandler.post { speakCallback?.invoke(line) }
 
-                // Animasi gelombang equalizer halus saat TTS berbicara (~2.8 detik)
                 var elapsed = 0L
-                while (elapsed < 2800L && isAlerting && !Thread.currentThread().isInterrupted) {
+                while (elapsed < 2800L && isAlertingFlag.get() && !Thread.currentThread().isInterrupted) {
                     val lvl = 0.34f + 0.30f * (0.5f + 0.5f * sin(elapsed * 0.011).toFloat())
                     DynamicBarController.updateAudioLevel(lvl)
                     Thread.sleep(80L)
@@ -579,9 +1235,8 @@ object PhoneFinder {
                 }
                 DynamicBarController.updateAudioLevel(0.10f)
 
-                // 3. Jeda tenang sebentar sebelum nyahut lagi
                 var pause = 0L
-                while (pause < 1500L && isAlerting && !Thread.currentThread().isInterrupted) {
+                while (pause < 1500L && isAlertingFlag.get() && !Thread.currentThread().isInterrupted) {
                     Thread.sleep(60L)
                     pause += 60L
                 }
@@ -624,7 +1279,7 @@ object PhoneFinder {
 
             val chunkSize = 1024
             var offset = 0
-            while (offset < pcm.size && isAlerting && !Thread.currentThread().isInterrupted) {
+            while (offset < pcm.size && isAlertingFlag.get() && !Thread.currentThread().isInterrupted) {
                 val count = min(chunkSize, pcm.size - offset)
                 val written = track.write(pcm, offset, count)
                 if (written <= 0) break
@@ -691,12 +1346,12 @@ object PhoneFinder {
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
         val camId = findTorchCameraId(cm) ?: return
         try {
-            while (isAlerting && !Thread.currentThread().isInterrupted) {
+            while (isAlertingFlag.get() && !Thread.currentThread().isInterrupted) {
                 setTorch(cm, camId, true)
                 Thread.sleep(180L)
                 setTorch(cm, camId, false)
                 var slept = 0L
-                while (slept < 1050L && isAlerting && !Thread.currentThread().isInterrupted) {
+                while (slept < 1050L && isAlertingFlag.get() && !Thread.currentThread().isInterrupted) {
                     Thread.sleep(70L)
                     slept += 70L
                 }
@@ -821,81 +1476,83 @@ object PhoneFinder {
         }
     }
 
-    private fun sendBroadcastBursts(payload: String) {
-        val data = payload.toByteArray(Charsets.UTF_8)
-        val targets = linkedSetOf<InetAddress>()
-        try {
-            targets.add(InetAddress.getByName("255.255.255.255"))
-        } catch (_: Exception) {
-        }
-        try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()
-            if (interfaces != null) {
-                while (interfaces.hasMoreElements()) {
-                    val iface = interfaces.nextElement()
-                    if (!iface.isUp || iface.isLoopback) continue
-                    for (ifaceAddr in iface.interfaceAddresses) {
-                        val bcast = ifaceAddr.broadcast ?: continue
-                        targets.add(bcast)
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-
-        try {
-            DatagramSocket().use { socket ->
-                socket.broadcast = true
-                repeat(3) {
-                    for (addr in targets) {
-                        try {
-                            socket.send(DatagramPacket(data, data.size, addr, UDP_PORT))
-                        } catch (_: Exception) {
-                        }
-                    }
-                    try {
-                        Thread.sleep(100L)
-                    } catch (_: InterruptedException) {
-                        return
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Gagal mengirim broadcast UDP: ${e.message}")
-        }
-    }
-
-    private fun sendDirectUdp(payload: String, targetAddr: InetAddress) {
-        try {
-            val data = payload.toByteArray(Charsets.UTF_8)
-            DatagramSocket().use { socket ->
-                repeat(2) {
-                    socket.send(DatagramPacket(data, data.size, targetAddr, UDP_PORT))
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun acquireMulticastLock(context: Context) {
+    private fun acquireRadioLocks(context: Context) {
         try {
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-            multicastLock = wm.createMulticastLock("jarvis_finder_lock").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (multicastLock?.isHeld != true) {
+                multicastLock = wm.createMulticastLock("jarvis_finder_mcast").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "JarvisAssistant:FinderWifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun releaseMulticastLock() {
+    private fun releaseRadioLocks() {
         try {
-            if (multicastLock?.isHeld == true) {
-                multicastLock?.release()
-            }
+            if (multicastLock?.isHeld == true) multicastLock?.release()
         } catch (_: Exception) {
         }
         multicastLock = null
+
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
+    }
+
+    private fun acquireAlertWakeLock(context: Context) {
+        try {
+            releaseAlertWakeLock()
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            alertWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisAssistant:FinderAlertLock").apply {
+                setReferenceCounted(false)
+                acquire(AUTO_STOP_MS + 5_000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseAlertWakeLock() {
+        try {
+            if (alertWakeLock?.isHeld == true) alertWakeLock?.release()
+        } catch (_: Exception) {
+        }
+        alertWakeLock = null
+    }
+
+    private fun acquireSendWakeLock(context: Context) {
+        try {
+            releaseSendWakeLock()
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            sendWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisAssistant:FinderSendLock").apply {
+                setReferenceCounted(false)
+                acquire(ACK_TIMEOUT_MS + 2_000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseSendWakeLock() {
+        try {
+            if (sendWakeLock?.isHeld == true) sendWakeLock?.release()
+        } catch (_: Exception) {
+        }
+        sendWakeLock = null
     }
 
     private fun cancelAutoStop() {
