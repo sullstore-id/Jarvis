@@ -106,6 +106,12 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- Activity pengaturan & 7 Pin GitHub Auto Create & Paste -->
+        <activity
+            android:name=".GitHubCreateBotActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
         <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
