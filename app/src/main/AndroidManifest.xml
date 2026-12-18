@@ -25,6 +25,10 @@
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
+    <!-- Izin PhoneFinder (Cari J.A.R.V.I.S. / F.R.I.D.A.Y. Lintas 2 HP) -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
     <uses-feature
         android:name="android.hardware.camera.flash"
         android:required="false" />
