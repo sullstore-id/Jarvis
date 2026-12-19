@@ -142,6 +142,16 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
         PhoneFinder.startListener(this)
+        LanFileShare.setIncomingCallback { file ->
+            mainHandler.post {
+                val honor = AssistantPersona.getHonorific(this).lowercase(Locale("id", "ID"))
+                speak(
+                    "Ada file masuk dari ${file.senderName}, $honor: ${file.displayName}. Tekan download untuk menyimpan.",
+                    enterCommandModeAfter = false
+                )
+            }
+        }
+        LanFileShare.startServer(this)
         isServiceInitialized = true
         mainHandler.post {
             configureVoiceLockAudioMode()
@@ -167,6 +177,16 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
         PhoneFinder.startListener(this)
+        LanFileShare.setIncomingCallback { file ->
+            mainHandler.post {
+                val honor = AssistantPersona.getHonorific(this).lowercase(Locale("id", "ID"))
+                speak(
+                    "Ada file masuk dari ${file.senderName}, $honor: ${file.displayName}. Tekan download untuk menyimpan.",
+                    enterCommandModeAfter = false
+                )
+            }
+        }
+        LanFileShare.startServer(this)
 
         if (!isServiceInitialized) {
             isServiceInitialized = true
@@ -883,6 +903,50 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
+    private fun handleFileShareVoiceCommand(rawText: String, isScreenLockedOrOff: Boolean): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        if (!LanFileShare.isFileShareCommand(lower)) return false
+
+        if (isScreenLockedOrOff) {
+            wakeUpDeviceScreen(unlock = false)
+            speak("Buka kunci layar dulu ya sebelum berbagi file.", enterCommandModeAfter = false)
+            return true
+        }
+
+        if (LanFileShare.isShareScreenOpen && LanFileShare.hasSelectedFile() && LanFileShare.isSendNowPhrase(lower)) {
+            LanFileShare.triggerVoiceSend(this) { msg ->
+                mainHandler.post { speak(msg, enterCommandModeAfter = false) }
+            }
+            return true
+        }
+
+        try {
+            val intent = Intent(this, FileShareActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal membuka FileShareActivity: ${e.message}")
+            speak("Gagal membuka menu berbagi file.", enterCommandModeAfter = false)
+            return true
+        }
+
+        if (LanFileShare.isIncomingListPhrase(lower)) {
+            val count = LanFileShare.getReceivedFiles(this).size
+            speak(
+                if (count > 0) "Membuka daftar file masuk. Ada $count file." else "Belum ada file masuk.",
+                enterCommandModeAfter = false
+            )
+        } else {
+            val target = if (AssistantPersona.isFriday(this)) "Jarvis" else "Friday"
+            speak(
+                "Membuka menu berbagi file ke $target. Pilih file dulu, lalu bilang kirim.",
+                enterCommandModeAfter = false
+            )
+        }
+        return true
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -926,6 +990,19 @@ class JarvisService : Service(), RecognitionListener {
             NotificationReplyManager.clearPendingReply()
             isListeningCommand = false
             if (handleGitHubVoiceCommand(norm.raw, isScreenLockedOrOff)) {
+                return
+            }
+        }
+
+        // 0-SHARE. Berbagi file LAN antar J.A.R.V.I.S. <-> F.R.I.D.A.Y.
+        if (isFinal && norm.hasWakeWord && LanFileShare.isFileShareCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (handleFileShareVoiceCommand(norm.raw, isScreenLockedOrOff)) {
                 return
             }
         }
@@ -2077,6 +2154,10 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
+        if (handleFileShareVoiceCommand(rawCommand, isScreenLockedOrOff)) {
+            return
+        }
+
         val searchReq = AutoSearchManager.parseCommand(this, command)
         if (searchReq != null) {
             performVoiceSearch(searchReq, isScreenLockedOrOff)
@@ -2293,6 +2374,8 @@ class JarvisService : Service(), RecognitionListener {
         PhoneFinder.stop(this)
         PhoneFinder.stopListener()
         PhoneFinder.setSpeakCallback(null)
+        LanFileShare.setIncomingCallback(null)
+        LanFileShare.stopServer()
         cancelPendingLock()
         cancelPendingStartListen()
         cancelCommandTimeout()
