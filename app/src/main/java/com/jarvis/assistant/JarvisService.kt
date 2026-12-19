@@ -17,8 +17,10 @@ import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.Equalizer
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -33,6 +35,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -47,6 +50,10 @@ class JarvisService : Service(), RecognitionListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var recognizerIntent: Intent? = null
     private var tts: TextToSpeech? = null
+    private var defaultVoiceBackup: Voice? = null
+    private var lastAppliedPersonaMode: AssistantPersona.Mode? = null
+    private var jarvisAudioSessionId: Int = AudioManager.ERROR
+    private var jarvisEqualizer: Equalizer? = null
 
     @Volatile
     private var isSpeaking = false
@@ -113,6 +120,16 @@ class JarvisService : Service(), RecognitionListener {
         private const val MAX_PIPE_ERRORS = 8
 
         const val ACTION_REFRESH_PERSONA = "com.jarvis.assistant.ACTION_REFRESH_PERSONA"
+
+        // Setelan khusus suara J.A.R.V.I.S. (F.R.I.D.A.Y. tidak diubah)
+        private const val JARVIS_MALE_TTS_PITCH = 0.90f     // crisp mid-low pria (kisaran 0.86f - 0.95f)
+        private const val JARVIS_MALE_TTS_RATE = 0.96f      // tenang & artikulatif (kisaran 0.92f - 1.00f)
+        private const val JARVIS_FALLBACK_TTS_PITCH = 0.80f // cadangan bila masih jatuh ke suara bawaan
+        private const val JARVIS_FALLBACK_TTS_RATE = 0.94f
+        private const val JARVIS_PREFERRED_VOICE_NAME = ""  // opsional: salin name suara pria dari Logcat
+        private val TTS_MALE_TOKENS = setOf("male", "pria", "laki", "cowok", "man")
+        private val TTS_FEMALE_TOKENS = setOf("female", "wanita", "perempuan", "cewek", "woman")
+        private val NON_ALPHA_REGEX = Regex("""[^a-z]+""")
 
         private val CTRL_WORD_SS_REGEX = Regex("""\bss\b""")
         private val CTRL_WORD_DATA_REGEX = Regex("""\bdata\b""")
@@ -578,11 +595,141 @@ class JarvisService : Service(), RecognitionListener {
             VoicePrintManager.loadOwnerProfile(this) != null
     }
 
-    private fun applyTtsVoiceSettings() {
+    private fun initJarvisEqualizer() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
+        if (jarvisEqualizer != null) return
         try {
-            tts?.setPitch(AssistantPersona.getTtsPitch(this))
-            tts?.setSpeechRate(AssistantPersona.getTtsSpeechRate(this))
+            if (jarvisAudioSessionId == AudioManager.ERROR) {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                jarvisAudioSessionId = am.generateAudioSessionId()
+            }
+            if (jarvisAudioSessionId == AudioManager.ERROR) return
+
+            val eq = Equalizer(0, jarvisAudioSessionId)
+            val range = eq.bandLevelRange
+            if (range != null && range.size >= 2) {
+                val minLevel = range[0].toInt()
+                val maxLevel = range[1].toInt()
+                val bandCount = eq.numberOfBands.toInt()
+                for (i in 0 until bandCount) {
+                    val band = i.toShort()
+                    val hz = eq.getCenterFreq(band) / 1000
+                    // Kurangi dentuman bawah, sedikit hangat di baritone bawah, angkat kejelasan vokal atas
+                    val targetMb = when {
+                        hz < 180 -> -200
+                        hz <= 450 -> 200
+                        hz <= 1200 -> -150
+                        hz <= 6000 -> 280
+                        else -> 100
+                    }
+                    eq.setBandLevel(band, targetMb.coerceIn(minLevel, maxLevel).toShort())
+                }
+            }
+            eq.enabled = (AssistantPersona.activeMode == AssistantPersona.Mode.JARVIS)
+            jarvisEqualizer = eq
+            Log.d(TAG, "Equalizer suara JARVIS aktif pada sessionId=$jarvisAudioSessionId")
+        } catch (e: Exception) {
+            Log.w(TAG, "Equalizer TTS tidak didukung di perangkat ini: ${e.message}")
+            releaseJarvisEqualizer()
+        }
+    }
+
+    private fun releaseJarvisEqualizer() {
+        try {
+            jarvisEqualizer?.release()
         } catch (_: Exception) {
+        }
+        jarvisEqualizer = null
+        jarvisAudioSessionId = AudioManager.ERROR
+    }
+
+    private fun applyTtsVoiceSettings() {
+        val engine = tts ?: return
+        try {
+            val currentMode = AssistantPersona.activeMode
+            lastAppliedPersonaMode = currentMode
+
+            if (currentMode == AssistantPersona.Mode.JARVIS) {
+                val chosenVoice = pickJarvisIndonesianVoice(engine)
+                if (chosenVoice != null) {
+                    engine.voice = chosenVoice
+                    engine.setPitch(JARVIS_MALE_TTS_PITCH)
+                    engine.setSpeechRate(JARVIS_MALE_TTS_RATE)
+                    Log.d(TAG, "Suara JARVIS aktif: ${chosenVoice.name}")
+                } else {
+                    val res = engine.setLanguage(Locale("id", "ID"))
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        engine.language = Locale.getDefault()
+                    }
+                    engine.setPitch(JARVIS_FALLBACK_TTS_PITCH)
+                    engine.setSpeechRate(JARVIS_FALLBACK_TTS_RATE)
+                    Log.d(TAG, "Suara pria belum terdeteksi otomatis; memakai tuning cadangan JARVIS.")
+                }
+                jarvisEqualizer?.enabled = true
+            } else {
+                // Mode F.R.I.D.A.Y. tetap memakai suara & setelan bawaan
+                jarvisEqualizer?.enabled = false
+                val res = engine.setLanguage(Locale("id", "ID"))
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.language = Locale.getDefault()
+                }
+                defaultVoiceBackup?.let { engine.voice = it }
+                engine.setPitch(AssistantPersona.getTtsPitch(this))
+                engine.setSpeechRate(AssistantPersona.getTtsSpeechRate(this))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal mengatur suara TTS: ${e.message}")
+        }
+    }
+
+    private fun pickJarvisIndonesianVoice(engine: TextToSpeech): Voice? {
+        val allVoices = try {
+            engine.voices
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val idVoices = allVoices.filter { voice ->
+            val lang = voice.locale?.language?.lowercase(Locale.ROOT).orEmpty()
+            lang == "id" || lang == "in"
+        }
+        if (idVoices.isEmpty()) return null
+
+        if (JARVIS_PREFERRED_VOICE_NAME.isNotBlank()) {
+            val exact = idVoices.firstOrNull {
+                it.name.equals(JARVIS_PREFERRED_VOICE_NAME.trim(), ignoreCase = true)
+            }
+            if (exact != null) return exact
+        }
+
+        val maleCandidates = idVoices.filter { voice ->
+            val rawMeta = (voice.name + " " + voice.features.orEmpty().joinToString(" "))
+                .lowercase(Locale.ROOT)
+            val tokens = rawMeta.split(NON_ALPHA_REGEX).filter { it.isNotEmpty() }
+            tokens.any { it in TTS_MALE_TOKENS } && tokens.none { it in TTS_FEMALE_TOKENS }
+        }
+
+        if (maleCandidates.isNotEmpty()) {
+            return maleCandidates.firstOrNull { !it.isNetworkConnectionRequired }
+                ?: maleCandidates.first()
+        }
+
+        return null
+    }
+
+    private fun logAvailableIndonesianVoices(engine: TextToSpeech) {
+        try {
+            val voices = engine.voices.orEmpty().filter { v ->
+                val lang = v.locale?.language?.lowercase(Locale.ROOT).orEmpty()
+                lang == "id" || lang == "in"
+            }
+            Log.d(TAG, "Daftar suara Bahasa Indonesia terpasang (${voices.size}):")
+            voices.forEach { v ->
+                val mode = if (v.isNetworkConnectionRequired) "online" else "offline"
+                Log.d(TAG, " -> name=${v.name} | locale=${v.locale} | $mode | features=${v.features}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal membaca daftar suara TTS: ${e.message}")
         }
     }
 
@@ -593,6 +740,11 @@ class JarvisService : Service(), RecognitionListener {
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.language = Locale.getDefault()
                 }
+                if (defaultVoiceBackup == null) {
+                    defaultVoiceBackup = tts?.voice ?: tts?.defaultVoice
+                }
+                tts?.let { logAvailableIndonesianVoices(it) }
+                initJarvisEqualizer()
                 applyTtsVoiceSettings()
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
@@ -644,6 +796,10 @@ class JarvisService : Service(), RecognitionListener {
         enterCommandModeAfter: Boolean,
         onFinished: (() -> Unit)? = null
     ) {
+        if (lastAppliedPersonaMode != AssistantPersona.activeMode) {
+            applyTtsVoiceSettings()
+        }
+
         isSpeaking = true
         isListeningCommand = enterCommandModeAfter
         pendingAfterSpeakAction = onFinished
@@ -664,6 +820,11 @@ class JarvisService : Service(), RecognitionListener {
 
         scheduleSpeakingWatchdog(watchdogMs)
         val params = Bundle()
+        if (AssistantPersona.activeMode == AssistantPersona.Mode.JARVIS &&
+            jarvisAudioSessionId != AudioManager.ERROR
+        ) {
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_SESSION_ID, jarvisAudioSessionId)
+        }
         tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY_${SystemClock.elapsedRealtime()}")
     }
 
@@ -2383,6 +2544,7 @@ class JarvisService : Service(), RecognitionListener {
         unregisterScreenStateReceiver()
         DynamicBarController.hideImmediate()
         stopAudioEngine()
+        releaseJarvisEqualizer()
         try {
             speechRecognizer?.destroy()
             tts?.stop()
