@@ -70,11 +70,20 @@ class JarvisService : Service(), RecognitionListener {
     private var startListenRunnable: Runnable? = null
     private var pendingLockRunnable: Runnable? = null
 
+    // Antrean perintah berantai yang menunggu langkah sebelumnya benar-benar selesai
+    private val chainQueue = mutableListOf<String>()
+    private var isChainActive = false
+    private var chainStepRunnable: Runnable? = null
+    private var chainWatchdogRunnable: Runnable? = null
+    private var chainGeneration = 0
+    private var currentChainStepSpoke = false
+    private var currentChainStepWaitsExternal = false
+
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    CommandChain.cancel()
+                    cancelLocalChain()
                     cancelPendingLock()
                     cancelCommandTimeout()
                     isListeningCommand = false
@@ -119,6 +128,10 @@ class JarvisService : Service(), RecognitionListener {
         private const val WAKE_COOLDOWN_MS = 3500L
         private const val MEDIA_COOLDOWN_MS = 900L
         private const val MAX_PIPE_ERRORS = 8
+
+        private const val CHAIN_GREETING_GAP_MS = 250L
+        private const val CHAIN_SPEECH_GAP_MS = 450L
+        private const val CHAIN_EXTERNAL_TIMEOUT_MS = 15000L
 
         const val ACTION_REFRESH_PERSONA = "com.jarvis.assistant.ACTION_REFRESH_PERSONA"
 
@@ -798,12 +811,22 @@ class JarvisService : Service(), RecognitionListener {
         pendingAfterSpeakAction = null
         if (action != null) {
             action.invoke()
+        } else if (isChainActive && currentChainStepSpoke) {
+            currentChainStepSpoke = false
+            if (chainQueue.isEmpty()) {
+                finishLocalChain(hideDelayMs = 1800L)
+            } else {
+                scheduleNextChainStep(chainGeneration, CHAIN_SPEECH_GAP_MS)
+            }
+            return
         } else if (isListeningCommand) {
             DynamicBarController.show(this, "Mendengarkan...", DynamicBarController.STATE_LISTENING)
         } else if (!PhoneFinder.isRunning()) {
             DynamicBarController.hideWithDelay(1800L)
         }
-        startListeningSafe(300L)
+        if (!isChainActive) {
+            startListeningSafe(300L)
+        }
     }
 
     private fun speak(
@@ -815,6 +838,12 @@ class JarvisService : Service(), RecognitionListener {
             applyTtsVoiceSettings()
         }
 
+        if (isChainActive && onFinished == null) {
+            currentChainStepSpoke = true
+            currentChainStepWaitsExternal = false
+            cancelChainStepWatchdog()
+        }
+
         isSpeaking = true
         isListeningCommand = enterCommandModeAfter
         pendingAfterSpeakAction = onFinished
@@ -822,7 +851,7 @@ class JarvisService : Service(), RecognitionListener {
 
         DynamicBarController.show(this, message, DynamicBarController.STATE_SPEAKING)
 
-        val watchdogMs = maxOf(4500L, (message.length * 85L).coerceAtMost(15000L))
+        val watchdogMs = maxOf(5500L, (message.length * 105L).coerceAtMost(18000L))
         if (enterCommandModeAfter) {
             val windowMs = if (GuardModeManager.isEnabled(this)) GUARD_AUTH_WINDOW_MS else COMMAND_WINDOW_MS
             if (GuardModeManager.isEnabled(this)) {
@@ -840,7 +869,15 @@ class JarvisService : Service(), RecognitionListener {
         ) {
             params.putInt(TextToSpeech.Engine.KEY_PARAM_SESSION_ID, jarvisAudioSessionId)
         }
-        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY_${SystemClock.elapsedRealtime()}")
+        val result = tts?.speak(
+            message,
+            TextToSpeech.QUEUE_FLUSH,
+            params,
+            "JARVIS_REPLY_${SystemClock.elapsedRealtime()}"
+        )
+        if (result == null || result == TextToSpeech.ERROR) {
+            scheduleSpeakingWatchdog(350L)
+        }
     }
 
     private fun speakActionConfirm(message: String, isFromChain: Boolean) {
@@ -851,7 +888,7 @@ class JarvisService : Service(), RecognitionListener {
         }
     }
 
-    private fun scheduleSpeakingWatchdog(timeoutMs: Long = 4500L) {
+    private fun scheduleSpeakingWatchdog(timeoutMs: Long = 5500L) {
         cancelSpeakingWatchdog()
         speakingWatchdogRunnable = Runnable {
             if (isSpeaking) {
@@ -887,7 +924,7 @@ class JarvisService : Service(), RecognitionListener {
         pendingLockRunnable = null
     }
 
-    // ==================== HELPER COMMAND CHAIN ("DAN", "LALU", DST.) ====================
+    // ==================== HELPER COMMAND CHAIN (ANTRIAN TUNGGU SELESAI) ====================
 
     private fun stripWakePhraseForChain(rawText: String): String {
         return rawText.trim().replace(LEADING_WAKE_REGEX, "").trim()
@@ -927,20 +964,146 @@ class JarvisService : Service(), RecognitionListener {
         val cleaned = rawCandidate.trim()
         if (cleaned.isEmpty() || shouldBypassChain(cleaned)) return false
 
+        val steps = CommandChain.splitSteps(cleaned)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (steps.size < 2) return false
+
+        cancelLocalChain()
+        chainQueue.addAll(steps)
+        isChainActive = true
+        val gen = chainGeneration
         val honorLower = AssistantPersona.getHonorific(this).lowercase(Locale("id", "ID"))
-        return CommandChain.tryExecuteChain(
-            context = this,
-            rawCommand = cleaned,
-            greeting = "Baik $honorLower",
-            onSpeak = { pesan ->
-                mainHandler.post {
-                    speak(pesan, enterCommandModeAfter = false)
-                }
-            },
-            executeSingleStep = { langkah, fromChain ->
-                executeVoiceCommand(langkah, isFromChain = fromChain)
+
+        Log.d(TAG, "[Chain] Memulai ${steps.size} langkah berurutan: $steps")
+        speak("Baik $honorLower.", enterCommandModeAfter = false) {
+            scheduleNextChainStep(gen, CHAIN_GREETING_GAP_MS)
+        }
+        return true
+    }
+
+    private fun scheduleNextChainStep(gen: Int, delayMs: Long) {
+        if (gen != chainGeneration || !isChainActive) return
+        chainStepRunnable?.let { mainHandler.removeCallbacks(it) }
+        chainStepRunnable = Runnable {
+            chainStepRunnable = null
+            runNextChainStep(gen)
+        }
+        mainHandler.postDelayed(chainStepRunnable!!, delayMs)
+    }
+
+    private fun runNextChainStep(gen: Int) {
+        if (gen != chainGeneration || !isChainActive) return
+        if (isSpeaking) {
+            scheduleNextChainStep(gen, 250L)
+            return
+        }
+        if (chainQueue.isEmpty()) {
+            finishLocalChain(hideDelayMs = 1500L)
+            return
+        }
+
+        val step = chainQueue.removeAt(0)
+        currentChainStepSpoke = false
+        currentChainStepWaitsExternal = false
+        cancelChainStepWatchdog()
+
+        Log.d(TAG, "[Chain] Menjalankan langkah: '$step' (sisa: ${chainQueue.size})")
+        executeVoiceCommand(step, isFromChain = true)
+
+        if (gen != chainGeneration || !isChainActive) return
+
+        when {
+            currentChainStepWaitsExternal -> {
+                scheduleChainStepWatchdog(gen, CHAIN_EXTERNAL_TIMEOUT_MS)
             }
-        )
+            currentChainStepSpoke -> {
+                // Dilanjutkan otomatis oleh finishSpeakingAndResume() tepat setelah onDone TTS
+            }
+            else -> {
+                if (chainQueue.isEmpty()) {
+                    finishLocalChain(hideDelayMs = 1200L)
+                } else {
+                    scheduleNextChainStep(gen, computeNonSpeechStepDelayMs(step))
+                }
+            }
+        }
+    }
+
+    private fun advanceChainFromExternal(gen: Int, delayMs: Long) {
+        if (gen != chainGeneration || !isChainActive) return
+        currentChainStepWaitsExternal = false
+        cancelChainStepWatchdog()
+        if (chainQueue.isEmpty()) {
+            finishLocalChain(hideDelayMs = 1500L)
+        } else {
+            scheduleNextChainStep(gen, delayMs)
+        }
+    }
+
+    private fun scheduleChainStepWatchdog(gen: Int, timeoutMs: Long) {
+        cancelChainStepWatchdog()
+        chainWatchdogRunnable = Runnable {
+            chainWatchdogRunnable = null
+            if (gen == chainGeneration && isChainActive && currentChainStepWaitsExternal) {
+                Log.w(TAG, "[Chain] Watchdog callback eksternal habis, lanjut ke langkah berikutnya.")
+                advanceChainFromExternal(gen, 250L)
+            }
+        }
+        mainHandler.postDelayed(chainWatchdogRunnable!!, timeoutMs)
+    }
+
+    private fun cancelChainStepWatchdog() {
+        chainWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        chainWatchdogRunnable = null
+    }
+
+    private fun finishLocalChain(hideDelayMs: Long) {
+        chainGeneration++
+        chainQueue.clear()
+        isChainActive = false
+        currentChainStepSpoke = false
+        currentChainStepWaitsExternal = false
+        chainStepRunnable?.let { mainHandler.removeCallbacks(it) }
+        chainStepRunnable = null
+        cancelChainStepWatchdog()
+        CommandChain.cancel()
+        if (!PhoneFinder.isRunning()) {
+            DynamicBarController.hideWithDelay(hideDelayMs)
+        }
+        startListeningSafe(300L)
+    }
+
+    private fun cancelLocalChain() {
+        chainGeneration++
+        chainQueue.clear()
+        isChainActive = false
+        currentChainStepSpoke = false
+        currentChainStepWaitsExternal = false
+        chainStepRunnable?.let { mainHandler.removeCallbacks(it) }
+        chainStepRunnable = null
+        cancelChainStepWatchdog()
+        CommandChain.cancel()
+    }
+
+    private fun computeNonSpeechStepDelayMs(step: String): Long {
+        val lower = step.lowercase(Locale("id", "ID"))
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val isScreenOff = !pm.isInteractive
+        return when {
+            isScreenOff && needsWakeBeforePanel(lower) -> 1150L
+            lower.startsWith("buka ") ||
+                lower.contains("tiktok") ||
+                lower.contains("tik tok") ||
+                lower.contains("youtube") ||
+                lower.contains("whatsapp") ||
+                lower.contains("instagram") ||
+                lower.contains("chrome") ||
+                lower.contains("spotify") -> 1200L
+            isControlPanelCommand(lower) -> 700L
+            lower.contains("kunci layar") || lower.contains("kunci hp") || lower.contains("matikan hp") -> 650L
+            else -> 550L
+        }
     }
 
     private fun initSpeechRecognizer() {
@@ -980,7 +1143,7 @@ class JarvisService : Service(), RecognitionListener {
         cancelPendingStartListen()
         startListenRunnable = Runnable {
             startListenRunnable = null
-            if (isSpeaking) return@Runnable
+            if (isSpeaking || isChainActive) return@Runnable
             try {
                 if (speechRecognizer == null) {
                     initSpeechRecognizer()
@@ -1203,7 +1366,12 @@ class JarvisService : Service(), RecognitionListener {
         val lower = rawText.lowercase(Locale("id", "ID")).trim()
         if (!FamilyFinder.isFamilyFinderCommand(this, lower)) return false
 
-        return FamilyFinder.handleVoiceCommand(
+        val gen = chainGeneration
+        if (isFromChain && isChainActive) {
+            currentChainStepWaitsExternal = true
+        }
+
+        val handled = FamilyFinder.handleVoiceCommand(
             context = this,
             rawText = rawText,
             onSpeak = { msg ->
@@ -1220,7 +1388,12 @@ class JarvisService : Service(), RecognitionListener {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                             }
                             startActivity(intent)
-                            speakActionConfirm("Membuka menu perangkat keluarga.", isFromChain)
+                            if (isFromChain) {
+                                Log.d(TAG, "[Chain] Membuka menu perangkat keluarga.")
+                                advanceChainFromExternal(gen, 900L)
+                            } else {
+                                speak("Membuka menu perangkat keluarga.", enterCommandModeAfter = false)
+                            }
                         } catch (e: Exception) {
                             Log.e(TAG, "Gagal membuka FamilyFinderActivity: ${e.message}")
                             speak("Gagal membuka menu perangkat keluarga.", enterCommandModeAfter = false)
@@ -1229,6 +1402,10 @@ class JarvisService : Service(), RecognitionListener {
                 }
             }
         )
+        if (!handled && isFromChain) {
+            currentChainStepWaitsExternal = false
+        }
+        return handled
     }
 
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
@@ -1243,7 +1420,7 @@ class JarvisService : Service(), RecognitionListener {
 
         // Jika HP ini sedang nyahut dipanggil HP satunya, hentikan langsung saat user bilang "ketemu"/"stop"
         if (isFinal && PhoneFinder.isRunning() && isFinderStopPhrase(rawTrimmed)) {
-            CommandChain.cancel()
+            cancelLocalChain()
             cancelCommandTimeout()
             isListeningCommand = false
             PhoneFinder.stop(this) { teks ->
@@ -1274,7 +1451,7 @@ class JarvisService : Service(), RecognitionListener {
                 lastWakeTriggerTime = now
                 cancelCommandTimeout()
                 isListeningCommand = false
-                CommandChain.cancel()
+                cancelLocalChain()
                 speak("Rangkaian perintah dibatalkan.", enterCommandModeAfter = false)
                 return
             }
@@ -1703,11 +1880,14 @@ class JarvisService : Service(), RecognitionListener {
                             DynamicBarController.show(this, status, DynamicBarController.STATE_LISTENING)
                         },
                         onDone = { resultMsg ->
-                            speak(resultMsg, enterCommandModeAfter = false)
+                            mainHandler.post {
+                                speak(resultMsg, enterCommandModeAfter = false)
+                            }
                         }
                     )
                 }
                 if (isFromChain) {
+                    if (isChainActive) currentChainStepWaitsExternal = true
                     Log.d(TAG, "[Chain] Mengirim lokasi ke ${target.displayName}")
                     doShare()
                 } else {
@@ -1784,7 +1964,7 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
         if (req.replyText.isEmpty()) {
-            if (isFromChain) CommandChain.cancel()
+            if (isFromChain) cancelLocalChain()
             NotificationReplyManager.setPendingReply(targetMsg)
             speak("Mau balas apa ke ${targetMsg.senderLabel}, Tuan?", enterCommandModeAfter = true)
             return
@@ -1819,10 +1999,13 @@ class JarvisService : Service(), RecognitionListener {
                 }
                 val doFallback = {
                     LocationShareManager.sendWhatsAppTextByName(this, res.contactName, res.replyText) { doneMsg ->
-                        speak(doneMsg, enterCommandModeAfter = false)
+                        mainHandler.post {
+                            speak(doneMsg, enterCommandModeAfter = false)
+                        }
                     }
                 }
                 if (isFromChain) {
+                    if (isChainActive) currentChainStepWaitsExternal = true
                     Log.d(TAG, "[Chain] Notifikasi tertutup, membalas ${res.contactName} lewat WhatsApp")
                     doFallback()
                 } else {
@@ -1974,7 +2157,7 @@ class JarvisService : Service(), RecognitionListener {
                     speak("Buka kunci layar dulu ya tuan sebelum mengirim pesan ke ${result.contact.displayName}.", enterCommandModeAfter = false)
                     return
                 }
-                if (isFromChain) CommandChain.cancel()
+                if (isFromChain) cancelLocalChain()
                 WhatsAppChatManager.setPendingPrompt(result.contact)
                 speak("Mau kirim pesan apa ke ${result.contact.displayName}, Tuan?", enterCommandModeAfter = true)
             }
@@ -2246,17 +2429,17 @@ class JarvisService : Service(), RecognitionListener {
     private fun performVoiceUnlock(isScreenLockedOrOff: Boolean, isFromChain: Boolean = false) {
         val cfg = UnlockConfigManager.loadConfig(this)
         if (!cfg.enabled) {
-            if (isFromChain) CommandChain.cancel()
+            if (isFromChain) cancelLocalChain()
             speak("Auto unlock belum diaktifkan di pengaturan, Tuan", enterCommandModeAfter = false)
             return
         }
         if (!UnlockConfigManager.hasValidSequence(cfg)) {
-            if (isFromChain) CommandChain.cancel()
+            if (isFromChain) cancelLocalChain()
             speak("Titik auto unlock belum diatur, Tuan", enterCommandModeAfter = false)
             return
         }
         if (JarvisAccessibilityService.instance == null) {
-            if (isFromChain) CommandChain.cancel()
+            if (isFromChain) cancelLocalChain()
             speak("Aksesibilitas belum aktif, Tuan", enterCommandModeAfter = false)
             return
         }
@@ -2268,14 +2451,21 @@ class JarvisService : Service(), RecognitionListener {
         if (isScreenLockedOrOff) {
             wakeUpDeviceScreen(unlock = false)
         }
+
+        val gen = chainGeneration
+        if (isFromChain && isChainActive) {
+            currentChainStepWaitsExternal = true
+        }
         speakActionConfirm("Membuka kunci tuan", isFromChain)
 
         JarvisAccessibilityService.runAutoUnlock(includeWakeDelay = isScreenLockedOrOff) { ok, msg ->
             Log.d(TAG, "Hasil Auto Unlock: ok=$ok, msg=$msg")
-            if (!ok) {
-                if (isFromChain) CommandChain.cancel()
-                mainHandler.post {
+            mainHandler.post {
+                if (!ok) {
+                    if (isFromChain && gen == chainGeneration) cancelLocalChain()
                     speak("Maaf tuan, layar kunci menolak sentuhan otomatis", enterCommandModeAfter = false)
+                } else if (isFromChain && gen == chainGeneration) {
+                    advanceChainFromExternal(gen, 750L)
                 }
             }
         }
@@ -2498,7 +2688,7 @@ class JarvisService : Service(), RecognitionListener {
 
         // Pembatalan rangkaian perintah berantai
         if (!isFromChain && CHAIN_CANCEL_REGEX.matches(command)) {
-            CommandChain.cancel()
+            cancelLocalChain()
             speak("Rangkaian perintah dibatalkan.", enterCommandModeAfter = false)
             return
         }
@@ -2596,12 +2786,21 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
-        if (VoiceCalculator.handleVoiceCommand(this, rawCommand) { reply ->
+        val calcHandled = if (isFromChain && isChainActive) {
+            currentChainStepWaitsExternal = true
+            val ok = VoiceCalculator.handleVoiceCommand(this, rawCommand) { reply ->
                 mainHandler.post { speak(reply, enterCommandModeAfter = false) }
             }
-        ) {
-            return
+            if (!ok) {
+                currentChainStepWaitsExternal = false
+            }
+            ok
+        } else {
+            VoiceCalculator.handleVoiceCommand(this, rawCommand) { reply ->
+                mainHandler.post { speak(reply, enterCommandModeAfter = false) }
+            }
         }
+        if (calcHandled) return
 
         when {
             isBatteryCommand(command) -> tellBatteryStatus()
@@ -2757,7 +2956,7 @@ class JarvisService : Service(), RecognitionListener {
             pipeErrorCount = 0
             processSpokenText(matches[0], isFinal = true)
         }
-        if (!isSpeaking) {
+        if (!isSpeaking && !isChainActive) {
             startListeningSafe(250L)
         }
     }
@@ -2773,7 +2972,7 @@ class JarvisService : Service(), RecognitionListener {
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onDestroy() {
-        CommandChain.cancel()
+        cancelLocalChain()
         JarvisAccessibilityService.stopAutoScroll()
         JarvisAccessibilityService.cancelWhatsAppCall()
         ControlPanelManager.cancelPending()
