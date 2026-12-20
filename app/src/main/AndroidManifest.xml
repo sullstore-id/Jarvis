@@ -120,6 +120,13 @@
             android:launchMode="singleTop"
             android:screenOrientation="portrait" />
 
+        <!-- Activity Cari Perangkat Keluarga (Wi-Fi Rumah) -->
+        <activity
+            android:name=".FamilyFinderActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait" />
+
         <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
