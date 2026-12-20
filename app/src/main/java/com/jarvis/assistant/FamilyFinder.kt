@@ -4,22 +4,15 @@ import android.content.Context
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
-import java.net.URL
-import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 object FamilyFinder {
@@ -27,18 +20,14 @@ object FamilyFinder {
     private const val PREFS_NAME = "family_finder_prefs"
     private const val KEY_PAIR_CODE = "pair_code"
     private const val KEY_DEVICES_JSON = "devices_json"
-    private const val KEY_RELAY_URL = "relay_url"
-    private const val KEY_RELAY_TOKEN = "relay_token"
+
+    // Kunci lama dari versi Relay (dibersihkan otomatis saat simpan kode pairing)
+    private const val LEGACY_KEY_RELAY_URL = "relay_url"
+    private const val LEGACY_KEY_RELAY_TOKEN = "relay_token"
 
     const val UDP_PORT = 47831
     private const val UDP_ACK_WAIT_MS = 2500L
     private const val UDP_SOCKET_TIMEOUT_MS = 350
-
-    private const val RELAY_ACK_WAIT_MS = 10_000L
-    private const val RELAY_DISCOVER_WAIT_MS = 7_500L
-    private const val RELAY_POLL_ACK_INTERVAL_MS = 500L
-    private const val HTTP_CONNECT_TIMEOUT_MS = 5000
-    private const val HTTP_READ_TIMEOUT_MS = 6000
     private const val MAX_TIME_SKEW_SEC = 90L
 
     private val executor = Executors.newCachedThreadPool()
@@ -63,8 +52,7 @@ object FamilyFinder {
     data class DiscoveredNode(
         val id: String,
         val name: String,
-        val ip: String,
-        val source: String = "Wi-Fi Rumah"
+        val ip: String
     )
 
     enum class Action { PING, STOP, DISCOVER, OPEN_SETUP }
@@ -83,20 +71,6 @@ object FamilyFinder {
             .trim('_')
     }
 
-    fun normalizeRelayUrl(raw: String): String = raw.trim().trimEnd('/')
-
-    fun isValidRelayUrl(raw: String): Boolean {
-        val clean = normalizeRelayUrl(raw)
-        if (clean.isEmpty()) return false
-        if (!clean.startsWith("https://", ignoreCase = true)) return false
-        return try {
-            val host = URL(clean).host
-            !host.isNullOrBlank()
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(input.toByteArray(Charsets.UTF_8))
@@ -112,10 +86,6 @@ object FamilyFinder {
             a.toByteArray(Charsets.UTF_8),
             b.toByteArray(Charsets.UTF_8)
         )
-    }
-
-    fun makeChannelId(pairCode: String, deviceId: String): String {
-        return sha256Hex("CHANNEL|${pairCode.trim()}|${normalizeId(deviceId)}").take(24)
     }
 
     fun makeToken(
@@ -139,35 +109,8 @@ object FamilyFinder {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_PAIR_CODE, code.trim())
-            .apply()
-    }
-
-    fun getRelayUrl(context: Context): String {
-        return normalizeRelayUrl(
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_RELAY_URL, "")
-                .orEmpty()
-        )
-    }
-
-    fun setRelayUrl(context: Context, url: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_RELAY_URL, normalizeRelayUrl(url))
-            .apply()
-    }
-
-    fun getRelayToken(context: Context): String {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_RELAY_TOKEN, "")
-            .orEmpty()
-            .trim()
-    }
-
-    fun setRelayToken(context: Context, token: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_RELAY_TOKEN, token.trim())
+            .remove(LEGACY_KEY_RELAY_URL)
+            .remove(LEGACY_KEY_RELAY_TOKEN)
             .apply()
     }
 
@@ -332,14 +275,9 @@ object FamilyFinder {
                 }
                 scanOnlineDevices(appCtx, timeoutMs = 2000L) { found ->
                     if (found.isEmpty()) {
-                        val hint = if (isValidRelayUrl(getRelayUrl(appCtx))) {
-                            "Belum ada perangkat keluarga yang merespons lewat Wi-Fi maupun internet."
-                        } else {
-                            "Belum ada perangkat keluarga yang merespons di Wi-Fi rumah."
-                        }
-                        onSpeak(hint)
+                        onSpeak("Belum ada perangkat keluarga yang merespons di Wi-Fi rumah.")
                     } else {
-                        val names = found.joinToString(", ") { "${it.name} via ${it.source}" }
+                        val names = found.joinToString(", ") { it.name }
                         onSpeak("Terdeteksi ${found.size} perangkat aktif: $names.")
                     }
                 }
@@ -347,27 +285,20 @@ object FamilyFinder {
             }
             Action.PING -> {
                 val dev = req.device ?: return false
-                sendCommandAsync(appCtx, dev, "PING") { ok, detail ->
+                sendCommandAsync(appCtx, dev, "PING") { ok, _ ->
                     if (ok) {
-                        val via = if (detail.contains("Internet")) " lewat internet" else ""
-                        onSpeak("${dev.name} sedang dibunyikan$via.")
+                        onSpeak("${dev.name} sedang dibunyikan.")
                     } else {
-                        val msg = if (isValidRelayUrl(getRelayUrl(appCtx))) {
-                            "${dev.name} belum merespons lewat Wi-Fi maupun internet. Pastikan HP menyala, tersambung jaringan, dan layanan pencari aktif."
-                        } else {
-                            "${dev.name} belum merespons. Pastikan terhubung ke Wi-Fi rumah dan layanan pencari aktif."
-                        }
-                        onSpeak(msg)
+                        onSpeak("${dev.name} belum merespons. Pastikan terhubung ke Wi-Fi rumah dan layanan pencari aktif.")
                     }
                 }
                 return true
             }
             Action.STOP -> {
                 val dev = req.device ?: return false
-                sendCommandAsync(appCtx, dev, "STOP") { ok, detail ->
+                sendCommandAsync(appCtx, dev, "STOP") { ok, _ ->
                     if (ok) {
-                        val via = if (detail.contains("Internet")) " lewat internet" else ""
-                        onSpeak("Alarm ${dev.name} dihentikan$via.")
+                        onSpeak("Alarm ${dev.name} dihentikan.")
                     } else {
                         onSpeak("${dev.name} tidak merespons perintah stop.")
                     }
@@ -403,31 +334,8 @@ object FamilyFinder {
                 put("token", token)
             }.toString()
 
-            // Prioritas 1: Wi-Fi Lokal (UDP 47831)
             val (udpOk, udpDetail) = sendCommandViaUdp(appCtx, device, pairCode, nonce, payloadJson)
-            if (udpOk) {
-                onDone(true, udpDetail)
-                return@execute
-            }
-
-            // Prioritas 2: Jalur Internet (HTTPS Relay) memakai nonce & ts yang sama agar idempoten
-            val relayUrl = getRelayUrl(appCtx)
-            if (isValidRelayUrl(relayUrl)) {
-                val relayToken = getRelayToken(appCtx)
-                val (relayOk, relayDetail) = sendCommandViaRelay(
-                    relayUrl = relayUrl,
-                    authToken = relayToken,
-                    pairCode = pairCode,
-                    deviceId = device.id,
-                    nonce = nonce,
-                    payloadJson = payloadJson,
-                    waitMs = RELAY_ACK_WAIT_MS
-                )
-                onDone(relayOk, relayDetail)
-                return@execute
-            }
-
-            onDone(false, udpDetail)
+            onDone(udpOk, udpDetail)
         }
     }
 
@@ -484,38 +392,6 @@ object FamilyFinder {
         }
     }
 
-    private fun sendCommandViaRelay(
-        relayUrl: String,
-        authToken: String,
-        pairCode: String,
-        deviceId: String,
-        nonce: String,
-        payloadJson: String,
-        waitMs: Long
-    ): Pair<Boolean, String> {
-        val channelId = makeChannelId(pairCode, deviceId)
-        val encodedNonce = URLEncoder.encode(nonce, "UTF-8")
-        return try {
-            val postCode = httpPostJson("$relayUrl/api/cmd/$channelId", payloadJson, authToken)
-            if (postCode !in 200..299) {
-                return false to "Server relay menolak permintaan (HTTP $postCode)"
-            }
-
-            val deadline = System.currentTimeMillis() + waitMs
-            while (System.currentTimeMillis() < deadline) {
-                val ackBody = httpGetJson("$relayUrl/api/ack/$channelId/$encodedNonce", authToken)
-                if (ackBody != null && verifyAckJson(ackBody, pairCode, deviceId, nonce) != null) {
-                    return true to "Internet Relay"
-                }
-                Thread.sleep(RELAY_POLL_ACK_INTERVAL_MS)
-            }
-            false to "Tidak ada balasan lewat Wi-Fi maupun internet"
-        } catch (e: Exception) {
-            Log.w(TAG, "Gagal lewat relay internet: ${e.message}")
-            false to "Gagal konek relay: ${e.javaClass.simpleName}"
-        }
-    }
-
     private fun verifyAckJson(
         jsonStr: String,
         pairCode: String,
@@ -553,10 +429,7 @@ object FamilyFinder {
         }
 
         executor.execute {
-            val foundLock = Any()
             val found = LinkedHashMap<String, DiscoveredNode>()
-
-            // 1. Scan Wi-Fi Lokal (UDP Broadcast)
             val nonce = UUID.randomUUID().toString()
             val tsSec = System.currentTimeMillis() / 1000L
             val token = makeToken(pairCode, "DISCOVER", "*", nonce, tsSec)
@@ -596,14 +469,11 @@ object FamilyFinder {
                         val respId = normalizeId(resp.optString("deviceId"))
                         val respName = resp.optString("deviceName").trim().ifEmpty { respId }
                         val ip = pkt.address?.hostAddress.orEmpty()
-                        synchronized(foundLock) {
-                            found[respId] = DiscoveredNode(
-                                id = respId,
-                                name = respName,
-                                ip = ip,
-                                source = "Wi-Fi Rumah"
-                            )
-                        }
+                        found[respId] = DiscoveredNode(
+                            id = respId,
+                            name = respName,
+                            ip = ip
+                        )
                         updateLastIp(appCtx, respId, ip)
                     } catch (_: java.net.SocketTimeoutException) {
                     } catch (_: Exception) {
@@ -618,116 +488,7 @@ object FamilyFinder {
                 }
             }
 
-            // 2. Cek perangkat tersimpan yang belum terlihat di Wi-Fi lewat HTTPS Relay
-            val relayUrl = getRelayUrl(appCtx)
-            if (isValidRelayUrl(relayUrl)) {
-                val relayToken = getRelayToken(appCtx)
-                val missing = synchronized(foundLock) {
-                    loadDevices(appCtx).filter { it.id !in found.keys }
-                }
-                if (missing.isNotEmpty()) {
-                    val latch = CountDownLatch(missing.size)
-                    for (dev in missing) {
-                        executor.execute {
-                            try {
-                                val devNonce = UUID.randomUUID().toString()
-                                val devTs = System.currentTimeMillis() / 1000L
-                                val devPayload = JSONObject().apply {
-                                    put("type", "FAMILY_FINDER")
-                                    put("action", "DISCOVER")
-                                    put("targetId", dev.id)
-                                    put("nonce", devNonce)
-                                    put("ts", devTs)
-                                    put("token", makeToken(pairCode, "DISCOVER", dev.id, devNonce, devTs))
-                                }.toString()
-
-                                val (ok, _) = sendCommandViaRelay(
-                                    relayUrl = relayUrl,
-                                    authToken = relayToken,
-                                    pairCode = pairCode,
-                                    deviceId = dev.id,
-                                    nonce = devNonce,
-                                    payloadJson = devPayload,
-                                    waitMs = RELAY_DISCOVER_WAIT_MS - 500L
-                                )
-                                if (ok) {
-                                    synchronized(foundLock) {
-                                        found[dev.id] = DiscoveredNode(
-                                            id = dev.id,
-                                            name = dev.name,
-                                            ip = dev.lastIp,
-                                            source = "Internet"
-                                        )
-                                    }
-                                }
-                            } finally {
-                                latch.countDown()
-                            }
-                        }
-                    }
-                    try {
-                        latch.await(RELAY_DISCOVER_WAIT_MS, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                    }
-                }
-            }
-
-            val resultList = synchronized(foundLock) { found.values.toList() }
-            onResult(resultList)
-        }
-    }
-
-    private fun httpPostJson(urlStr: String, body: String, authToken: String): Int {
-        val bytes = body.toByteArray(Charsets.UTF_8)
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection)
-        return try {
-            conn.requestMethod = "POST"
-            conn.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-            conn.readTimeout = HTTP_READ_TIMEOUT_MS
-            conn.doOutput = true
-            conn.setFixedLengthStreamingMode(bytes.size)
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            if (authToken.isNotBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer $authToken")
-            }
-            conn.outputStream.use { os ->
-                os.write(bytes)
-                os.flush()
-            }
-            val code = conn.responseCode
-            try {
-                (if (code in 200..299) conn.inputStream else conn.errorStream)?.close()
-            } catch (_: Exception) {
-            }
-            code
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun httpGetJson(urlStr: String, authToken: String): String? {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection)
-        return try {
-            conn.requestMethod = "GET"
-            conn.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-            conn.readTimeout = HTTP_READ_TIMEOUT_MS
-            if (authToken.isNotBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer $authToken")
-            }
-            when (conn.responseCode) {
-                HttpURLConnection.HTTP_OK -> {
-                    BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                }
-                else -> {
-                    try {
-                        conn.errorStream?.close()
-                    } catch (_: Exception) {
-                    }
-                    null
-                }
-            }
-        } finally {
-            conn.disconnect()
+            onResult(found.values.toList())
         }
     }
 
