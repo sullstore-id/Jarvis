@@ -1108,6 +1108,38 @@ class JarvisService : Service(), RecognitionListener {
         return true
     }
 
+    private fun handleFamilyFinderVoiceCommand(rawText: String, isScreenLockedOrOff: Boolean): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        if (!FamilyFinder.isFamilyFinderCommand(this, lower)) return false
+
+        return FamilyFinder.handleVoiceCommand(
+            context = this,
+            rawText = rawText,
+            onSpeak = { msg ->
+                mainHandler.post { speak(msg, enterCommandModeAfter = false) }
+            },
+            onOpenSetup = {
+                mainHandler.post {
+                    if (isScreenLockedOrOff) {
+                        wakeUpDeviceScreen(unlock = false)
+                        speak("Buka kunci layar dulu sebelum mengatur perangkat keluarga.", enterCommandModeAfter = false)
+                    } else {
+                        try {
+                            val intent = Intent(this, FamilyFinderActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                            startActivity(intent)
+                            speak("Membuka menu perangkat keluarga.", enterCommandModeAfter = false)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Gagal membuka FamilyFinderActivity: ${e.message}")
+                            speak("Gagal membuka menu perangkat keluarga.", enterCommandModeAfter = false)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -1164,6 +1196,19 @@ class JarvisService : Service(), RecognitionListener {
             NotificationReplyManager.clearPendingReply()
             isListeningCommand = false
             if (handleFileShareVoiceCommand(norm.raw, isScreenLockedOrOff)) {
+                return
+            }
+        }
+
+        // 0-FAMILY-FINDER. Cari HP/tablet keluarga di Wi-Fi rumah
+        if (isFinal && norm.hasWakeWord && FamilyFinder.isFamilyFinderCommand(this, text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (handleFamilyFinderVoiceCommand(norm.raw, isScreenLockedOrOff)) {
                 return
             }
         }
@@ -2316,6 +2361,10 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         if (handleFileShareVoiceCommand(rawCommand, isScreenLockedOrOff)) {
+            return
+        }
+
+        if (handleFamilyFinderVoiceCommand(rawCommand, isScreenLockedOrOff)) {
             return
         }
 
