@@ -6,7 +6,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
@@ -22,8 +21,6 @@ class FamilyFinderActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var pairCodeInput: EditText
-    private lateinit var relayUrlInput: EditText
-    private lateinit var relayTokenInput: EditText
     private lateinit var deviceIdInput: EditText
     private lateinit var deviceNameInput: EditText
     private lateinit var aliasesInput: EditText
@@ -51,7 +48,7 @@ class FamilyFinderActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#38BDF8"))
         })
         content.addView(TextView(this).apply {
-            text = "Prioritas Wi-Fi rumah (UDP). Jika Wi-Fi mati dan URL Relay HTTPS diisi, otomatis lewat internet (data seluler / Wi-Fi lain). Tanpa GPS atau mikrofon."
+            text = "Memanggil HP/tablet keluarga di Wi-Fi rumah yang sudah memasang Family Finder Node (hanya membunyikan alarm lokal, tanpa GPS atau mikrofon)."
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, dp(4), 0, dp(14))
@@ -66,68 +63,37 @@ class FamilyFinderActivity : AppCompatActivity() {
         }
         content.addView(statusText, marginBottom(14))
 
-        // Kartu Kode Pairing & Relay HTTPS
+        // Kartu Kode Pairing (khusus Wi-Fi rumah)
         val pairCard = buildCard()
-        pairCard.addView(sectionTitle("1. Kode Pairing & Relay Internet"))
+        pairCard.addView(sectionTitle("1. Kode Pairing Keluarga"))
         pairCodeInput = buildInput("Kode pairing keluarga (min. 4 karakter)")
         pairCodeInput.setText(FamilyFinder.getPairCode(this))
-        pairCard.addView(pairCodeInput, marginBottom(8))
+        pairCard.addView(pairCodeInput, marginBottom(10))
 
-        relayUrlInput = buildInput("URL Relay HTTPS (opsional, contoh: https://domain-relay)")
-        relayUrlInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        relayUrlInput.setText(FamilyFinder.getRelayUrl(this))
-        pairCard.addView(relayUrlInput, marginBottom(8))
-
-        relayTokenInput = buildInput("Token Auth Relay (opsional, samakan dengan server)")
-        relayTokenInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        relayTokenInput.setText(FamilyFinder.getRelayToken(this))
-        pairCard.addView(relayTokenInput, marginBottom(6))
-
-        pairCard.addView(TextView(this).apply {
-            text = "Kosongkan URL Relay jika hanya ingin memakai Wi-Fi rumah. Wajib diawali https:// bila diisi."
-            textSize = 11f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 0, 0, dp(10))
-        })
-
-        val savePairBtn = buildButton("Simpan Pengaturan", "#0284C7")
+        val savePairBtn = buildButton("Simpan Kode Pairing", "#0284C7")
         savePairBtn.setOnClickListener {
             val code = pairCodeInput.text.toString().trim()
-            val relayUrl = FamilyFinder.normalizeRelayUrl(relayUrlInput.text.toString())
-            val relayToken = relayTokenInput.text.toString().trim()
             if (code.length < 4) {
                 toast("Kode pairing minimal 4 karakter")
                 return@setOnClickListener
             }
-            if (relayUrl.isNotEmpty() && !FamilyFinder.isValidRelayUrl(relayUrl)) {
-                toast("URL Relay harus valid dan diawali https://")
-                return@setOnClickListener
-            }
             FamilyFinder.setPairCode(this, code)
-            FamilyFinder.setRelayUrl(this, relayUrl)
-            FamilyFinder.setRelayToken(this, relayToken)
-            relayUrlInput.setText(relayUrl)
-            val modeMsg = if (relayUrl.isNotEmpty()) "Wi-Fi + Internet Relay" else "Wi-Fi rumah saja"
-            setStatus("Pengaturan tersimpan ($modeMsg).")
-            toast("Pengaturan disimpan")
+            setStatus("Kode pairing tersimpan.")
+            toast("Kode pairing disimpan")
         }
         pairCard.addView(savePairBtn)
         content.addView(pairCard, marginBottom(14))
 
-        // Kartu Scan Wi-Fi & Cek Internet
+        // Kartu Scan Wi-Fi Rumah
         val scanCard = buildCard()
-        scanCard.addView(sectionTitle("2. Scan Perangkat Aktif"))
-        val scanBtn = buildButton("Scan Wi-Fi & Cek Internet", "#0D9488")
+        scanCard.addView(sectionTitle("2. Scan Wi-Fi Rumah"))
+        val scanBtn = buildButton("Scan Perangkat Aktif", "#0D9488")
         scanBtn.setOnClickListener {
             if (FamilyFinder.getPairCode(this).length < 4) {
                 toast("Simpan kode pairing dulu")
                 return@setOnClickListener
             }
-            val checkingRelay = FamilyFinder.isValidRelayUrl(FamilyFinder.getRelayUrl(this))
-            setStatus(
-                if (checkingRelay) "Memindai Wi-Fi rumah & mengecek relay internet..."
-                else "Memindai Wi-Fi rumah..."
-            )
+            setStatus("Memindai Wi-Fi rumah...")
             discoveredContainer.removeAllViews()
             FamilyFinder.scanOnlineDevices(this, timeoutMs = 2000L) { list ->
                 mainHandler.post {
@@ -186,7 +152,7 @@ class FamilyFinderActivity : AppCompatActivity() {
     private fun renderDiscovered(nodes: List<FamilyFinder.DiscoveredNode>) {
         discoveredContainer.removeAllViews()
         if (nodes.isEmpty()) {
-            setStatus("Tidak ada perangkat yang merespons. Pastikan HP menyala, ada koneksi, & layanan node aktif.")
+            setStatus("Tidak ada perangkat yang merespons. Pastikan satu Wi-Fi & layanan node aktif.")
             return
         }
         setStatus("Ditemukan ${nodes.size} perangkat aktif.")
@@ -199,7 +165,7 @@ class FamilyFinderActivity : AppCompatActivity() {
             }
             val ipText = node.ip.ifBlank { "-" }
             val info = TextView(this).apply {
-                text = "${node.name}\nID: ${node.id} • $ipText • ${node.source}"
+                text = "${node.name}\nID: ${node.id} • $ipText"
                 textSize = 12f
                 setTextColor(Color.parseColor("#E2E8F0"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -220,7 +186,7 @@ class FamilyFinderActivity : AppCompatActivity() {
                     )
                 )
                 renderDevices()
-                setStatus("${node.name} ditambahkan (${node.source}).")
+                setStatus("${node.name} ditambahkan.")
             }
             row.addView(info)
             row.addView(addBtn)
@@ -256,7 +222,7 @@ class FamilyFinderActivity : AppCompatActivity() {
                 setTextColor(Color.WHITE)
             })
             box.addView(TextView(this).apply {
-                text = "ID: ${dev.id} | Alias: $aliasLabel\nIP Wi-Fi terakhir: $ipLabel"
+                text = "ID: ${dev.id} | Alias: $aliasLabel\nIP terakhir: $ipLabel"
                 textSize = 12f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(0, dp(2), 0, dp(8))
@@ -269,7 +235,7 @@ class FamilyFinderActivity : AppCompatActivity() {
             val delBtn = buildSmallButton("HAPUS", "#DC2626")
 
             pingBtn.setOnClickListener {
-                setStatus("Memanggil ${dev.name} (Wi-Fi dulu, lalu internet bila diatur)...")
+                setStatus("Memanggil ${dev.name} di Wi-Fi rumah...")
                 FamilyFinder.sendCommandAsync(this, dev, "PING") { ok, detail ->
                     mainHandler.post {
                         setStatus(if (ok) "${dev.name} berbunyi — $detail" else "Gagal: $detail")
