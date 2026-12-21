@@ -127,6 +127,12 @@
             android:launchMode="singleTop"
             android:screenOrientation="portrait" />
 
+        <!-- Activity Anti-Scam & Cek Link (Offline) -->
+        <activity
+            android:name=".AntiScamActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
         <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
