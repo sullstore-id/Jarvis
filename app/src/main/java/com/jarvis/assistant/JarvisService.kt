@@ -16,9 +16,11 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.Equalizer
 import android.os.BatteryManager
@@ -42,6 +44,8 @@ import androidx.core.content.ContextCompat
 import java.io.OutputStream
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.exp
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class JarvisService : Service(), RecognitionListener {
@@ -69,6 +73,8 @@ class JarvisService : Service(), RecognitionListener {
     private var speakingWatchdogRunnable: Runnable? = null
     private var startListenRunnable: Runnable? = null
     private var pendingLockRunnable: Runnable? = null
+    private var isTtsReady = false
+    private var pendingSpecialDaySpeech: String? = null
 
     // Antrean perintah berantai yang menunggu langkah sebelumnya benar-benar selesai
     private val chainQueue = mutableListOf<String>()
@@ -134,6 +140,7 @@ class JarvisService : Service(), RecognitionListener {
         private const val CHAIN_EXTERNAL_TIMEOUT_MS = 15000L
 
         const val ACTION_REFRESH_PERSONA = "com.jarvis.assistant.ACTION_REFRESH_PERSONA"
+        const val ACTION_SPECIAL_DAY_EVENT = "com.jarvis.assistant.ACTION_SPECIAL_DAY_EVENT"
 
         // Setelan khusus suara J.A.R.V.I.S. (F.R.I.D.A.Y. tidak diubah)
         private const val JARVIS_MALE_TTS_PITCH = 0.90f     // crisp mid-low pria (kisaran 0.86f - 0.95f)
@@ -197,6 +204,7 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
         LanFileShare.startServer(this)
+        SpecialDayManager.scheduleAll(this)
         isServiceInitialized = true
         mainHandler.post {
             configureVoiceLockAudioMode()
@@ -247,6 +255,9 @@ class JarvisService : Service(), RecognitionListener {
             }
         }
         GuardShieldController.syncMonitoring(this)
+        if (intent?.action == ACTION_SPECIAL_DAY_EVENT) {
+            handleSpecialDayTrigger(intent)
+        }
         return START_STICKY
     }
 
@@ -799,6 +810,16 @@ class JarvisService : Service(), RecognitionListener {
                         }
                     }
                 })
+                mainHandler.post {
+                    isTtsReady = true
+                    val queuedSpeech = pendingSpecialDaySpeech
+                    pendingSpecialDaySpeech = null
+                    if (!queuedSpeech.isNullOrBlank()) {
+                        playCelebrationChime {
+                            speak(queuedSpeech, enterCommandModeAfter = false)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1522,6 +1543,119 @@ class JarvisService : Service(), RecognitionListener {
         return handled
     }
 
+    private fun handleSpecialDayTrigger(intent: Intent) {
+        val title = intent.getStringExtra(SpecialDayManager.EXTRA_EVENT_TITLE) ?: "Hari Spesial!"
+        val dateLabel = intent.getStringExtra(SpecialDayManager.EXTRA_EVENT_DATE_LABEL) ?: ""
+        val speech = intent.getStringExtra(SpecialDayManager.EXTRA_EVENT_SPEECH) ?: ""
+        if (speech.isBlank()) return
+
+        cancelLocalChain()
+        cancelCommandTimeout()
+        cancelPendingStartListen()
+        isListeningCommand = false
+        closePipeWriteOnly()
+        try {
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {
+        }
+
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "JarvisAssistant:SpecialDayServiceWake"
+            )
+            wl.acquire(6000L)
+        } catch (_: Exception) {
+        }
+
+        SpecialDayManager.launchCelebrationUI(
+            context = this,
+            title = title,
+            dateLabel = dateLabel,
+            speech = speech,
+            autoSpeakFallback = false
+        )
+
+        if (isTtsReady && tts != null) {
+            playCelebrationChime {
+                speak(speech, enterCommandModeAfter = false)
+            }
+        } else {
+            pendingSpecialDaySpeech = speech
+        }
+    }
+
+    private fun playCelebrationChime(onDone: () -> Unit) {
+        Thread {
+            var track: AudioTrack? = null
+            try {
+                val sampleRate = 22050
+                val notes = doubleArrayOf(523.25, 659.25, 783.99, 1046.50) // C5-E5-G5-C6
+                val noteSamples = (sampleRate * 0.14).toInt()
+                val totalSamples = noteSamples * notes.size + (sampleRate * 0.25).toInt()
+                val pcm = ShortArray(totalSamples)
+
+                for (n in notes.indices) {
+                    val freq = notes[n]
+                    val start = n * noteSamples
+                    val dur = if (n == notes.lastIndex) {
+                        noteSamples + (sampleRate * 0.25).toInt()
+                    } else {
+                        (noteSamples * 1.4).toInt()
+                    }
+                    for (i in 0 until dur) {
+                        val idx = start + i
+                        if (idx >= totalSamples) break
+                        val t = i.toDouble() / sampleRate
+                        val attack = (i / (sampleRate * 0.015)).coerceIn(0.0, 1.0)
+                        val decay = exp(-4.5 * (i.toDouble() / dur))
+                        val wave = sin(2.0 * Math.PI * freq * t) + 0.25 * sin(4.0 * Math.PI * freq * t)
+                        val mixed = pcm[idx].toInt() + (wave * attack * decay * 9000.0).toInt()
+                        pcm[idx] = mixed.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    }
+                }
+
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                track = AudioTrack(
+                    attrs,
+                    format,
+                    maxOf(minBuf, pcm.size * 2),
+                    AudioTrack.MODE_STATIC,
+                    AudioManager.AUDIO_SESSION_ID_GENERATE
+                )
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep((totalSamples * 1000L / sampleRate) + 40L)
+            } catch (e: Exception) {
+                Log.w(TAG, "Chime dilewati: ${e.message}")
+            } finally {
+                try {
+                    track?.stop()
+                    track?.release()
+                } catch (_: Exception) {
+                }
+                mainHandler.post { onDone() }
+            }
+        }.start()
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -1651,6 +1785,18 @@ class JarvisService : Service(), RecognitionListener {
             if (handleLaptopBridgeVoiceCommand(norm.raw, isScreenLockedOrOff)) {
                 return
             }
+        }
+
+        // 0-SPECIAL. Tes cepat ucapan & animasi hari spesial
+        if (isFinal && norm.hasWakeWord && SpecialDayManager.isPreviewCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            SpecialDayManager.triggerPreviewNow(this)
+            return
         }
 
         // 0-FINDER. Cari J.A.R.V.I.S. <-> F.R.I.D.A.Y. lintas 2 HP (WAJIB di atas Auto Search Google)
@@ -2894,6 +3040,11 @@ class JarvisService : Service(), RecognitionListener {
             return
         }
 
+        if (SpecialDayManager.isPreviewCommand(command)) {
+            SpecialDayManager.triggerPreviewNow(this)
+            return
+        }
+
         if (!isAddressedToOtherPersonaForFinder(rawCommand) && shouldInvokePhoneFinder(rawCommand)) {
             if (PhoneFinder.handleVoiceCommand(this, rawCommand) { teks ->
                     mainHandler.post {
@@ -3137,6 +3288,8 @@ class JarvisService : Service(), RecognitionListener {
         cancelPendingStartListen()
         cancelCommandTimeout()
         cancelSpeakingWatchdog()
+        isTtsReady = false
+        pendingSpecialDaySpeech = null
         unregisterScreenStateReceiver()
         DynamicBarController.hideImmediate()
         stopAudioEngine()
