@@ -1408,6 +1408,69 @@ class JarvisService : Service(), RecognitionListener {
         return handled
     }
 
+    private fun handleAntiScamVoiceCommand(
+        rawText: String,
+        isScreenLockedOrOff: Boolean,
+        isFromChain: Boolean = false
+    ): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        if (!AntiScamAnalyzer.isAntiScamCommand(lower)) return false
+
+        val gen = chainGeneration
+        if (isFromChain && isChainActive) {
+            currentChainStepWaitsExternal = true
+        }
+
+        val handled = AntiScamAnalyzer.handleVoiceCommand(
+            context = this,
+            rawText = rawText,
+            screenTextProvider = {
+                if (isScreenLockedOrOff) {
+                    null
+                } else {
+                    val root = try {
+                        JarvisAccessibilityService.instance?.rootInActiveWindow
+                    } catch (_: Exception) {
+                        null
+                    }
+                    AntiScamAnalyzer.extractVisibleText(root)
+                }
+            },
+            onSpeak = { msg ->
+                mainHandler.post { speak(msg, enterCommandModeAfter = false) }
+            },
+            onShowBanner = null,
+            onOpenMenu = {
+                mainHandler.post {
+                    if (isScreenLockedOrOff) {
+                        wakeUpDeviceScreen(unlock = false)
+                        speak("Buka kunci layar dulu sebelum membuka menu Anti-Scam.", enterCommandModeAfter = false)
+                    } else {
+                        try {
+                            val intent = Intent(this, AntiScamActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            if (isFromChain) {
+                                Log.d(TAG, "[Chain] Membuka menu Anti-Scam.")
+                                advanceChainFromExternal(gen, 900L)
+                            } else {
+                                speak("Membuka menu Anti-Scam.", enterCommandModeAfter = false)
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Gagal membuka AntiScamActivity: ${e.message}")
+                            speak("Gagal membuka menu Anti-Scam.", enterCommandModeAfter = false)
+                        }
+                    }
+                }
+            }
+        )
+        if (!handled && isFromChain) {
+            currentChainStepWaitsExternal = false
+        }
+        return handled
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -1509,6 +1572,19 @@ class JarvisService : Service(), RecognitionListener {
             NotificationReplyManager.clearPendingReply()
             isListeningCommand = false
             if (handleFamilyFinderVoiceCommand(norm.raw, isScreenLockedOrOff)) {
+                return
+            }
+        }
+
+        // 0-ANTI-SCAM. Analisis link & pesan penipuan secara offline
+        if (isFinal && norm.hasWakeWord && AntiScamAnalyzer.isAntiScamCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (handleAntiScamVoiceCommand(norm.raw, isScreenLockedOrOff)) {
                 return
             }
         }
@@ -2743,6 +2819,10 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         if (handleFamilyFinderVoiceCommand(rawCommand, isScreenLockedOrOff, isFromChain)) {
+            return
+        }
+
+        if (handleAntiScamVoiceCommand(rawCommand, isScreenLockedOrOff, isFromChain)) {
             return
         }
 
