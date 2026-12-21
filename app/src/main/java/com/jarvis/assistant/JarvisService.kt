@@ -1471,6 +1471,57 @@ class JarvisService : Service(), RecognitionListener {
         return handled
     }
 
+    private fun handleLaptopBridgeVoiceCommand(
+        rawText: String,
+        isScreenLockedOrOff: Boolean,
+        isFromChain: Boolean = false
+    ): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        if (!LaptopBridge.isLaptopCommand(lower)) return false
+
+        val gen = chainGeneration
+        if (isFromChain && isChainActive) {
+            currentChainStepWaitsExternal = true
+        }
+
+        val handled = LaptopBridge.handleVoiceCommand(
+            context = this,
+            rawText = rawText,
+            onSpeak = { msg ->
+                mainHandler.post { speak(msg, enterCommandModeAfter = false) }
+            },
+            onOpenMenu = { focusAction ->
+                mainHandler.post {
+                    if (isScreenLockedOrOff) {
+                        wakeUpDeviceScreen(unlock = false)
+                        speak("Buka kunci layar dulu sebelum membuka menu laptop.", enterCommandModeAfter = false)
+                    } else {
+                        try {
+                            val intent = Intent(this, LaptopBridgeActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                if (focusAction != null) putExtra("FOCUS_ACTION", focusAction)
+                            }
+                            startActivity(intent)
+                            if (isFromChain) {
+                                Log.d(TAG, "[Chain] Membuka menu laptop.")
+                                advanceChainFromExternal(gen, 900L)
+                            } else if (focusAction == null) {
+                                speak("Membuka menu sambungan laptop.", enterCommandModeAfter = false)
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Gagal membuka LaptopBridgeActivity: ${e.message}")
+                            speak("Gagal membuka menu laptop.", enterCommandModeAfter = false)
+                        }
+                    }
+                }
+            }
+        )
+        if (!handled && isFromChain) {
+            currentChainStepWaitsExternal = false
+        }
+        return handled
+    }
+
     private fun processSpokenText(rawText: String, isFinal: Boolean) {
         val rawTrimmed = rawText.trim()
         if (rawTrimmed.isEmpty() || isSpeaking) return
@@ -1585,6 +1636,19 @@ class JarvisService : Service(), RecognitionListener {
             NotificationReplyManager.clearPendingReply()
             isListeningCommand = false
             if (handleAntiScamVoiceCommand(norm.raw, isScreenLockedOrOff)) {
+                return
+            }
+        }
+
+        // 0-LAPTOP. Kontrol & sambungan Wi-Fi ke JarvisDesktop (Windows 11)
+        if (isFinal && norm.hasWakeWord && LaptopBridge.isLaptopCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (handleLaptopBridgeVoiceCommand(norm.raw, isScreenLockedOrOff)) {
                 return
             }
         }
@@ -2823,6 +2887,10 @@ class JarvisService : Service(), RecognitionListener {
         }
 
         if (handleAntiScamVoiceCommand(rawCommand, isScreenLockedOrOff, isFromChain)) {
+            return
+        }
+
+        if (handleLaptopBridgeVoiceCommand(rawCommand, isScreenLockedOrOff, isFromChain)) {
             return
         }
 
