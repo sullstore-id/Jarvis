@@ -141,6 +141,17 @@
             android:launchMode="singleTop"
             android:screenOrientation="portrait" />
 
+        <!-- Activity Ucapan & Animasi Hari Spesial (tampil di atas layar kunci) -->
+        <activity
+            android:name=".SpecialDayActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/Theme.JarvisAssistant" />
+
         <!-- Service utama Jarvis -->
         <service
             android:name=".JarvisService"
@@ -175,6 +186,12 @@
         <!-- Receiver untuk menghidupkan ulang Service jika dihapus dari Recent Apps -->
         <receiver
             android:name=".RestartReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <!-- Receiver untuk penjadwalan & pemicu Ucapan Hari Spesial -->
+        <receiver
+            android:name=".SpecialDayReceiver"
             android:enabled="true"
             android:exported="false" />
 
