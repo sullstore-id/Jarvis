@@ -431,7 +431,7 @@ object AntiScamAnalyzer {
             }
 
             val hostNoWww = rawHost.removePrefix("www.")
-            if (hostNoWww in MESSENGER_LINK_REGEX) {
+            if (MESSENGER_LINK_REGEX.matches(hostNoWww)) {
                 hasMessengerLink = true
             }
             if (hostNoWww in SHORTENER_HOSTS) {
