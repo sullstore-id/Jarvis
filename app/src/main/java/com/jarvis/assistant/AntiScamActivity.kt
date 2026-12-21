@@ -197,8 +197,8 @@ class AntiScamActivity : AppCompatActivity() {
         }
     }
 
-    private fun runAnalysis(text: String) {
-        val result = AntiScamAnalyzer.analyze(text)
+    private fun runAnalysis(inputText: String) {
+        val result = AntiScamAnalyzer.analyze(inputText)
         lastSummaryText = result.summaryText
 
         val levelColor = result.level.colorHex
