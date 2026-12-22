@@ -167,7 +167,7 @@ class JarvisService : Service(), RecognitionListener {
 
         // Regex bantu untuk CommandChain (perintah berantai "dan" / "lalu" / dst.)
         private val LEADING_WAKE_REGEX = Regex(
-            """^\s*(?:(?:halo|hallo|hai|hey|hei|oke|ok|ya|eh)[,.:;\s]+)?(?:bangun[,.:;\s]+)?(?:jarvis|jarfiz|jarfis|jarpis|jarvish|friday|fridey|fraiday|feriday)(?:\s+bangun)?\s*[,.:;\-]*\s*""",
+            """^\s*(?:(?:halo|hallo|hai|hey|hei|oke|ok|ya|eh)[,.:;\s]+)?(?:bangun[,.:;\s]+)?(?:jarvis|jarfiz|jarfis|jarpis|jarvish|javis|friday|fridey|fraiday|feriday)(?:\s+bangun)?\s*[,.:;\-]*\s*""",
             RegexOption.IGNORE_CASE
         )
         private val CHAIN_CANCEL_REGEX = Regex(
@@ -176,6 +176,10 @@ class JarvisService : Service(), RecognitionListener {
         )
         private val CHAIN_DATE_COMBO_REGEX = Regex(
             """\b(?:hari\s+dan\s+tanggal|tanggal\s+dan\s+hari)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CHAIN_OTHER_ACTION_REGEX = Regex(
+            """\b(senter|wifi|wi-fi|bluetooth|blutut|data|hotspot|pesawat|kecerahan|volume|mute|screenshot|ss|buka|tutup|keluar|kunci|matikan|baterai|batre|jam|pukul|tanggal|hari apa|kirim|telepon|telpon|vc|video call|balas|baca|cari|putar|like|scroll|laptop|github|anti[- ]?scam|mode waspada)\b""",
             RegexOption.IGNORE_CASE
         )
     }
@@ -205,6 +209,7 @@ class JarvisService : Service(), RecognitionListener {
         }
         LanFileShare.startServer(this)
         SpecialDayManager.scheduleAll(this)
+        WeatherManager.prefetchIfStaleOnWifi(this)
         isServiceInitialized = true
         mainHandler.post {
             configureVoiceLockAudioMode()
@@ -961,6 +966,14 @@ class JarvisService : Service(), RecognitionListener {
         val firstLower = steps[0].lowercase(Locale("id", "ID"))
         val secondLower = steps[1].lowercase(Locale("id", "ID"))
 
+        // Cegah pemecahan pertanyaan cuaca tunggal seperti "apakah hari ini mendung dan hujan?"
+        if (WeatherManager.isWeatherCommand(lower) &&
+            steps.size == 2 &&
+            !CHAIN_OTHER_ACTION_REGEX.containsMatchIn(secondLower)
+        ) {
+            return true
+        }
+
         // Cegah pemecahan kata kerja tunggal tanpa objek, mis. "cari dan bunyikan hp adek"
         if (firstLower in setOf("cari", "buka", "kirim")) {
             return true
@@ -1543,6 +1556,33 @@ class JarvisService : Service(), RecognitionListener {
         return handled
     }
 
+    private fun handleWeatherVoiceCommand(
+        rawText: String,
+        isFromChain: Boolean = false
+    ): Boolean {
+        val lower = rawText.lowercase(Locale("id", "ID")).trim()
+        if (!WeatherManager.isWeatherCommand(lower)) return false
+
+        val gen = chainGeneration
+        if (isFromChain && isChainActive) {
+            currentChainStepWaitsExternal = true
+        }
+
+        val handled = WeatherManager.handleVoiceCommand(
+            context = this,
+            rawText = rawText
+        ) { reply ->
+            mainHandler.post {
+                if (isFromChain && gen != chainGeneration) return@post
+                speak(reply, enterCommandModeAfter = false)
+            }
+        }
+        if (!handled && isFromChain) {
+            currentChainStepWaitsExternal = false
+        }
+        return handled
+    }
+
     private fun handleSpecialDayTrigger(intent: Intent) {
         val title = intent.getStringExtra(SpecialDayManager.EXTRA_EVENT_TITLE) ?: "Hari Spesial!"
         val dateLabel = intent.getStringExtra(SpecialDayManager.EXTRA_EVENT_DATE_LABEL) ?: ""
@@ -1797,6 +1837,19 @@ class JarvisService : Service(), RecognitionListener {
             isListeningCommand = false
             SpecialDayManager.triggerPreviewNow(this)
             return
+        }
+
+        // 0-WEATHER. Cek prakiraan cuaca & hujan (hemat baterai, cache offline)
+        if (isFinal && norm.hasWakeWord && WeatherManager.isWeatherCommand(text)) {
+            if (!verifyCurrentVoice(isPartial = false)) return
+            lastWakeTriggerTime = now
+            cancelCommandTimeout()
+            WhatsAppChatManager.clearPendingPrompt()
+            NotificationReplyManager.clearPendingReply()
+            isListeningCommand = false
+            if (handleWeatherVoiceCommand(norm.raw)) {
+                return
+            }
         }
 
         // 0-FINDER. Cari J.A.R.V.I.S. <-> F.R.I.D.A.Y. lintas 2 HP (WAJIB di atas Auto Search Google)
@@ -3042,6 +3095,10 @@ class JarvisService : Service(), RecognitionListener {
 
         if (SpecialDayManager.isPreviewCommand(command)) {
             SpecialDayManager.triggerPreviewNow(this)
+            return
+        }
+
+        if (handleWeatherVoiceCommand(rawCommand, isFromChain)) {
             return
         }
 
