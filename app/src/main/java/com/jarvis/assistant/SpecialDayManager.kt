@@ -70,22 +70,22 @@ object SpecialDayManager {
     )
 
     private val MONTH_MAP = mapOf(
-        "januari" to 1, "jan" to 1,
-        "februari" to 2, "pebruari" to 2, "feb" to 2,
-        "maret" to 3, "mar" to 3,
+        "januari" to 1, "january" to 1, "jan" to 1,
+        "februari" to 2, "pebruari" to 2, "february" to 2, "feb" to 2,
+        "maret" to 3, "march" to 3, "mar" to 3,
         "april" to 4, "apr" to 4,
-        "mei" to 5,
-        "juni" to 6, "jun" to 6,
-        "juli" to 7, "jul" to 7,
-        "agustus" to 8, "ags" to 8, "agu" to 8, "aug" to 8,
+        "mei" to 5, "may" to 5,
+        "juni" to 6, "june" to 6, "jun" to 6,
+        "juli" to 7, "july" to 7, "jul" to 7,
+        "agustus" to 8, "august" to 8, "ags" to 8, "agu" to 8, "aug" to 8,
         "september" to 9, "sep" to 9, "sept" to 9,
-        "oktober" to 10, "okt" to 10, "oct" to 10,
+        "oktober" to 10, "october" to 10, "okt" to 10, "oct" to 10,
         "november" to 11, "nopember" to 11, "nov" to 11,
-        "desember" to 12, "des" to 12, "dec" to 12
+        "desember" to 12, "december" to 12, "des" to 12, "dec" to 12
     )
 
     private val MONTH_PATTERN =
-        "januari|februari|pebruari|maret|april|mei|juni|juli|agustus|september|oktober|november|nopember|desember|jan|feb|mar|apr|ags|agu|aug|sep|sept|okt|oct|nov|des|dec"
+        "januari|january|februari|pebruari|february|maret|march|april|mei|may|juni|june|juli|july|agustus|august|september|oktober|october|november|nopember|desember|december|jan|feb|mar|apr|ags|agu|aug|sep|sept|okt|oct|nov|des|dec"
 
     private val DAY_MONTH_REGEX = Regex(
         """\b(\d{1,2})\s+(?:bulan\s+)?($MONTH_PATTERN)\b""",
@@ -93,6 +93,18 @@ object SpecialDayManager {
     )
     private val MONTH_DAY_REGEX = Regex(
         """\b($MONTH_PATTERN)\s+(?:tanggal\s+|tgl\s+)?(\d{1,2})\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DAY_NUMERIC_MONTH_REGEX = Regex(
+        """\b(\d{1,2})\s+bulan\s+(\d{1,2})\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val NUMERIC_MONTH_DAY_REGEX = Regex(
+        """\bbulan\s+(\d{1,2})\s+(?:tanggal\s+|tgl\s+)?(\d{1,2})\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DAY_SPOKEN_MONTH_REGEX = Regex(
+        """\b(\d{1,2})\s+bulan\s+(satu|dua\s+belas|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas)\b""",
         RegexOption.IGNORE_CASE
     )
     private val NUMERIC_DATE_REGEX = Regex(
@@ -104,24 +116,28 @@ object SpecialDayManager {
     )
 
     private val HALF_TIME_REGEX = Regex(
-        """\b(?:jam|pukul)\s+setengah\s+(\d{1,2}|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas|dua\s+belas)(?:\s+(pagi|siang|sore|malam|dini\s+hari))?\b""",
+        """\b(?:jam|pukul)\s+setengah\s+(\d{1,2}|satu|dua\s+belas|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas)(?:\s+(pagi|siang|sore|malam|dini\s+hari))?\b""",
         RegexOption.IGNORE_CASE
     )
     private val FULL_TIME_REGEX = Regex(
         """\b(?:jam|pukul)\s+(\d{1,2})(?:(?:\s*[:.]\s*|\s+lewat\s+|\s+(?!$MONTH_PATTERN\b))(\d{1,2})(?!\s+(?:$MONTH_PATTERN)\b))?(?:\s+menit)?(?:\s+(pagi|siang|sore|malam|dini\s+hari))?\b""",
         RegexOption.IGNORE_CASE
     )
+    private val SPOKEN_HOUR_REGEX = Regex(
+        """\b(?:jam|pukul)\s+(satu|dua\s+belas|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas)(?:\s+(pagi|siang|sore|malam|dini\s+hari))?\b""",
+        RegexOption.IGNORE_CASE
+    )
 
     private val BIRTHDAY_WORD_REGEX = Regex(
-        """\b(ulang\s+tahun|ultah|hari\s+lahir)\b""",
+        """\b(?:ulang\s*tahu?n(?:ku|mu|nya)?|ultah(?:ku|mu|nya)?|hari\s+lahir(?:ku|mu|nya)?|tanggal\s+lahir(?:ku|mu|nya)?|tgl\s+lahir(?:ku|mu|nya)?|birthday)\b""",
         RegexOption.IGNORE_CASE
     )
     private val EXCLUDED_CONTEXT_REGEX = Regex(
-        """\b(cari|search|putar|play|lagu|musik|video|youtube|tiktok|tik tok|spotify|kirim|chat|wa|whatsapp|telepon|telpon|vc|video call|balas|baca|terjemah|translate|buka|kado|hadiah|toko|shopee|tokopedia|lazada)\b""",
+        """\b(cari|search|putar|play|lagu|musik|video|youtube|tiktok|tik\s+tok|spotify|kirim|chat|wa|whatsapp|telepon|telpon|vc|video\s+call|balas|terjemah|translate|kado|hadiah|toko|shopee|tokopedia|lazada)\b""",
         RegexOption.IGNORE_CASE
     )
     private val SET_ACTION_REGEX = Regex(
-        """\b(atur|set|setel|simpan|ubah|ganti|update|daftar|catat|masukkan|masukkin|tambah|ingat|ingatkan)\b""",
+        """\b(atur|aturnya|set|setel|setting|seting|simpan|simpen|ubah|ganti|update|daftar|daftarkan|catat|catet|catetin|masukkan|masukkin|tambah|tambahkan|pasang|bikin|buat|ingat|ingatkan|ingetin|jadwalkan|tandai)\b""",
         RegexOption.IGNORE_CASE
     )
     private val DELETE_ACTION_REGEX = Regex(
@@ -129,7 +145,7 @@ object SpecialDayManager {
         RegexOption.IGNORE_CASE
     )
     private val QUERY_ACTION_REGEX = Regex(
-        """\b(kapan|cek|lihat|berapa|jadwal|tanggal berapa)\b""",
+        """\b(kapan|cek|lihat|baca|buka|info|status|berapa|jadwal|tanggal\s+berapa)\b""",
         RegexOption.IGNORE_CASE
     )
     private val MULTI_SPACE_REGEX = Regex("""\s+""")
@@ -235,12 +251,7 @@ object SpecialDayManager {
         if (isPreviewCommand(lower)) return true
         if (!BIRTHDAY_WORD_REGEX.containsMatchIn(lower)) return false
         if (EXCLUDED_CONTEXT_REGEX.containsMatchIn(lower)) return false
-
-        return SET_ACTION_REGEX.containsMatchIn(lower) ||
-            DELETE_ACTION_REGEX.containsMatchIn(lower) ||
-            QUERY_ACTION_REGEX.containsMatchIn(lower) ||
-            parseDate(lower) !is DateParseResult.NotFound ||
-            parseTime(lower) !is TimeParseResult.NotFound
+        return true
     }
 
     /**
@@ -253,6 +264,10 @@ object SpecialDayManager {
         if (EXCLUDED_CONTEXT_REGEX.containsMatchIn(lower)) return null
 
         val honor = AssistantPersona.getHonorific(context).lowercase(Locale("id", "ID"))
+        val dateRes = parseDate(lower)
+        val timeRes = parseTime(lower)
+        val hasSetVerb = SET_ACTION_REGEX.containsMatchIn(lower)
+        Log.d(TAG, "Input ulang tahun: '$lower' | date=$dateRes | time=$timeRes")
 
         // 1. Hapus / nonaktifkan jadwal ulang tahun
         if (DELETE_ACTION_REGEX.containsMatchIn(lower)) {
@@ -262,10 +277,6 @@ object SpecialDayManager {
             deleteBirthday(context)
             return "Jadwal ucapan ulang tahun sudah dihapus, $honor."
         }
-
-        val dateRes = parseDate(lower)
-        val timeRes = parseTime(lower)
-        val hasSetVerb = SET_ACTION_REGEX.containsMatchIn(lower)
 
         // 2. Validasi jika tanggal atau jam tidak masuk akal
         if (dateRes is DateParseResult.InvalidDay) {
@@ -284,15 +295,7 @@ object SpecialDayManager {
         ) {
             val saved = getSavedBirthdayEvent(context)
                 ?: return "Tanggal ulang tahun belum diatur, $honor. Bilang misalnya, atur ulang tahun tanggal 10 mei."
-            val monthName = MONTH_NAMES[saved.month - 1]
-            val nextTrigger = computeNextTriggerMillis(saved)
-            val daysLeft = calendarDaysBetween(System.currentTimeMillis(), nextTrigger)
-            val countdown = when (daysLeft) {
-                0L -> "hari ini"
-                1L -> "besok"
-                else -> "$daysLeft hari lagi"
-            }
-            return "Jadwal ulang tahun tersimpan pada tanggal ${saved.day} $monthName, ${formatTimeSpeech(saved.hour, saved.minute)}. Pengingat berikutnya $countdown, $honor."
+            return formatSavedBirthdaySpeech(saved, honor)
         }
 
         // 4. Atur / ubah tanggal (dan jam jika ikut disebutkan)
@@ -341,12 +344,28 @@ object SpecialDayManager {
             return "Siap $honor, jam ucapan ulang tahun tanggal ${updated.day} $monthName diubah ke ${formatTimeSpeech(timeRes.hour, timeRes.minute)}.$exactNote"
         }
 
-        // 6. User menyebut "atur ulang tahun" tapi belum menyebut tanggal/jam
+        // 6. Fallback aman supaya tidak jatuh ke openRequestedApp ("aplikasi tidak ditemukan")
         if (hasSetVerb) {
             return "Sebutkan tanggal dan bulannya ya $honor, misalnya: atur ulang tahun tanggal 10 mei jam 7 pagi."
         }
+        val saved = getSavedBirthdayEvent(context)
+        return if (saved != null) {
+            formatSavedBirthdaySpeech(saved, honor)
+        } else {
+            "Untuk mengatur ulang tahun, bilang misalnya: atur ulang tahun tanggal 10 mei jam 7 pagi, $honor."
+        }
+    }
 
-        return null
+    private fun formatSavedBirthdaySpeech(saved: SpecialEvent, honor: String): String {
+        val monthName = MONTH_NAMES[saved.month - 1]
+        val nextTrigger = computeNextTriggerMillis(saved)
+        val daysLeft = calendarDaysBetween(System.currentTimeMillis(), nextTrigger)
+        val countdown = when (daysLeft) {
+            0L -> "hari ini"
+            1L -> "besok"
+            else -> "$daysLeft hari lagi"
+        }
+        return "Jadwal ulang tahun tersimpan pada tanggal ${saved.day} $monthName, ${formatTimeSpeech(saved.hour, saved.minute)}. Pengingat berikutnya $countdown, $honor."
     }
 
     private fun saveBirthday(context: Context, month: Int, day: Int, hour: Int, minute: Int) {
@@ -403,6 +422,30 @@ object SpecialDayManager {
             }
         }
 
+        DAY_NUMERIC_MONTH_REGEX.find(lower)?.let { m ->
+            val day = m.groupValues[1].toIntOrNull()
+            val month = m.groupValues[2].toIntOrNull()
+            if (day != null && month != null && month in 1..12) {
+                return validateDate(month, day)
+            }
+        }
+
+        NUMERIC_MONTH_DAY_REGEX.find(lower)?.let { m ->
+            val month = m.groupValues[1].toIntOrNull()
+            val day = m.groupValues[2].toIntOrNull()
+            if (day != null && month != null && month in 1..12) {
+                return validateDate(month, day)
+            }
+        }
+
+        DAY_SPOKEN_MONTH_REGEX.find(lower)?.let { m ->
+            val day = m.groupValues[1].toIntOrNull()
+            val month = parseSpokenInt(m.groupValues[2])
+            if (day != null && month != null && month in 1..12) {
+                return validateDate(month, day)
+            }
+        }
+
         NUMERIC_DATE_REGEX.find(lower)?.let { m ->
             val day = m.groupValues[1].toIntOrNull()
             val month = m.groupValues[2].toIntOrNull()
@@ -411,9 +454,10 @@ object SpecialDayManager {
             }
         }
 
-        // Fallback jika SpeechRecognizer menulis angka tanggal sebagai kata (mis. "tujuh belas agustus")
+        // Fallback jika angka tanggal ditulis sebagai kata (sebelum atau sesudah nama bulan)
         MONTH_WORD_REGEX.find(lower)?.let { m ->
             val month = MONTH_MAP[m.groupValues[1].lowercase(Locale.ROOT)] ?: return@let
+
             val before = lower.substring(0, m.range.first)
                 .replace(Regex("""\bbulan\s*$"""), "")
                 .trim()
@@ -424,6 +468,21 @@ object SpecialDayManager {
                     val day = parseSpokenInt(candidate)
                     if (day != null) {
                         return validateDate(month, day)
+                    }
+                }
+            }
+
+            val afterRaw = lower.substring(m.range.last + 1).trim()
+            if (!afterRaw.startsWith("jam ") && !afterRaw.startsWith("pukul ")) {
+                val after = afterRaw.replace(Regex("""^(?:tanggal|tgl)\s+"""), "").trim()
+                if (after.isNotEmpty()) {
+                    val words = after.split(MULTI_SPACE_REGEX).filter { it.isNotBlank() }
+                    for (len in minOf(3, words.size) downTo 1) {
+                        val candidate = words.take(len).joinToString(" ")
+                        val day = parseSpokenInt(candidate)
+                        if (day != null) {
+                            return validateDate(month, day)
+                        }
                     }
                 }
             }
@@ -470,6 +529,14 @@ object SpecialDayManager {
             val hour = applyPeriod(rawHour, period)
             if (hour !in 0..23 || minute !in 0..59) return TimeParseResult.Invalid
             return TimeParseResult.Found(hour, minute)
+        }
+
+        SPOKEN_HOUR_REGEX.find(lower)?.let { m ->
+            val rawHour = parseSpokenInt(m.groupValues[1]) ?: return TimeParseResult.Invalid
+            val period = m.groupValues[2]
+            val hour = applyPeriod(rawHour, period)
+            if (hour !in 0..23) return TimeParseResult.Invalid
+            return TimeParseResult.Found(hour, 0)
         }
 
         return TimeParseResult.NotFound
